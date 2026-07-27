@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>VPS Hostel Study Duty Tracker</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
   :root {
     --navy: #0d2149;
@@ -213,9 +214,10 @@
 
 <script>
 // ============================================================
-// CONFIG — paste your Apps Script Web App deployment URL here
+// CONFIG — your Apps Script Web App deployment URL
 // ============================================================
 const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyUJ8dWs5NmqTK2er84e-xzqVC06RSCTS1rZPr7b-a1MBeHlKJ6CJECvUkdvIJ8QajR/exec';
+
 const ALL_SUBJECTS = ['Hindi', 'English', 'Maths', 'Science', 'SST', 'EVS'];
 const POLL_MS = 8000;
 
@@ -227,6 +229,7 @@ let STATE = {
   chapters: [],
   records: [],
   duty: [],
+  attendance: [],
   tab: 'duty',
 };
 
@@ -283,8 +286,10 @@ function doLogout() {
 async function bootApp() {
   document.getElementById('loginScreen').style.display = 'none';
   document.getElementById('appScreen').style.display = 'block';
-  document.getElementById('userLine').textContent =
-    STATE.user.username + ' \u00b7 ' + (STATE.user.role === 'admin' ? 'Admin' : ('Teacher \u2014 ' + STATE.user.teacherName));
+  const roleLabel = STATE.user.role === 'admin' ? 'Admin'
+    : STATE.user.role === 'warden' ? ('Warden' + (STATE.user.teacherName ? ' \u2014 ' + STATE.user.teacherName : ''))
+    : ('Teacher \u2014 ' + STATE.user.teacherName);
+  document.getElementById('userLine').textContent = STATE.user.username + ' \u00b7 ' + roleLabel;
   await loadAll();
   renderTabs();
   renderTab();
@@ -300,6 +305,7 @@ async function loadAll() {
     STATE.chapters = res.chapters;
     STATE.records = res.records;
     STATE.duty = res.duty || [];
+    STATE.attendance = res.attendance || [];
   }
 }
 async function pollRecords() {
@@ -326,9 +332,9 @@ function el(html) {
   d.innerHTML = html.trim();
   return d.firstChild;
 }
-function studentSubjects(student) {
-  if (!student) return ALL_SUBJECTS;
-  const fromSheet = STATE.subjects.filter(s => s.Class === student.Class).map(s => s.Subject);
+function subjectsForClass(cls) {
+  if (!cls) return [];
+  const fromSheet = STATE.subjects.filter(s => s.Class === cls).map(s => s.Subject);
   return fromSheet.length ? fromSheet : ALL_SUBJECTS;
 }
 function chaptersFor(cls, subject) {
@@ -337,6 +343,15 @@ function chaptersFor(cls, subject) {
 }
 function pct(rec) { return Math.round((Number(rec.Marks) / Number(rec.MaxMarks)) * 100); }
 function pctColor(p) { return p < 40 ? '#991b1b' : p < 60 ? '#92400e' : '#166534'; }
+function hostelTypeFor(gender) {
+  const g = String(gender || '').trim().toUpperCase();
+  if (g === 'M' || g === 'MALE') return 'Boys';
+  if (g === 'F' || g === 'FEMALE') return 'Girls';
+  return 'Unspecified';
+}
+function isAdmin() { return STATE.user && STATE.user.role === 'admin'; }
+function isWarden() { return STATE.user && STATE.user.role === 'warden'; }
+function sortByName(arr) { return arr.slice().sort((a, b) => String(a.Name || '').localeCompare(String(b.Name || ''))); }
 function badge(tier) {
   const cls = 'badge-' + (tier || 'Nodata').replace(' ', '');
   return `<span class="badge ${cls}">${tier || 'No data'}</span>`;
@@ -352,16 +367,24 @@ function mondayOf(dateStr) {
 const TABS = [
   { id: 'duty', label: 'Duty schedule' },
   { id: 'log', label: 'Log entry' },
+  { id: 'attendance', label: 'Attendance', roles: ['admin', 'warden'] },
   { id: 'teachers', label: 'Teachers' },
   { id: 'subjects', label: 'Subjects & chapters' },
   { id: 'student', label: 'Student dashboard' },
   { id: 'teacherdash', label: 'Teacher dashboard' },
   { id: 'weekly', label: 'Weekly trends' },
+  { id: 'reports', label: 'Reports', roles: ['admin'] },
 ];
+function visibleTabs() {
+  const role = STATE.user ? STATE.user.role : '';
+  return TABS.filter(t => !t.roles || t.roles.includes(role));
+}
 function renderTabs() {
   const bar = document.getElementById('tabBar');
   bar.innerHTML = '';
-  TABS.forEach(t => {
+  const tabs = visibleTabs();
+  if (!tabs.find(t => t.id === STATE.tab)) STATE.tab = tabs[0].id;
+  tabs.forEach(t => {
     const btn = document.createElement('button');
     btn.className = 'tab-btn' + (STATE.tab === t.id ? ' active' : '');
     btn.textContent = t.label;
@@ -377,11 +400,13 @@ function renderTab() {
   c.innerHTML = '';
   if (STATE.tab === 'duty') return renderDuty(c);
   if (STATE.tab === 'log') return renderLogEntry(c);
+  if (STATE.tab === 'attendance') return renderAttendance(c);
   if (STATE.tab === 'teachers') return renderTeachers(c);
   if (STATE.tab === 'subjects') return renderSubjects(c);
   if (STATE.tab === 'student') return renderStudentDash(c);
   if (STATE.tab === 'teacherdash') return renderTeacherDash(c);
   if (STATE.tab === 'weekly') return renderWeekly(c);
+  if (STATE.tab === 'reports') return renderReports(c);
 }
 
 // ---------------- DUTY SCHEDULE ----------------
@@ -505,30 +530,146 @@ function renderDuty(c) {
   c.appendChild(addCard);
 }
 
+// ---------------- ATTENDANCE ----------------
+let attSel = { date: todayStr(), cls: '', hostel: 'Boys' };
+let attDraft = {}; // studentId -> 'Present' | 'Absent', for the currently loaded date
+
+function loadAttDraftForDate(students, date) {
+  attDraft = {};
+  students.forEach(s => {
+    const existing = STATE.attendance.find(a => a.Date === date && a.StudentID === s.ID);
+    attDraft[s.ID] = existing ? existing.Status : 'Present';
+  });
+}
+
+function renderAttendance(c) {
+  c.appendChild(el('<div class="empty" style="margin-bottom:14px;">Mark attendance by hostel. Switch Boys/Girls to see that hostel\u2019s list \u2014 each list is built from the Gender column on Students.</div>'));
+
+  const topRow = el('<div class="grid2" style="margin-bottom:16px;"></div>');
+  const dateField = field('Date', '<input type="text" id="attDate" placeholder="YYYY-MM-DD" value="'+attSel.date+'">');
+  topRow.appendChild(dateField);
+  setTimeout(() => { document.getElementById('attDate').oninput = e => { attSel.date = e.target.value; renderTab(); }; }, 0);
+
+  const classOpts = [{v:'',t:'All classes'}].concat(classList().map(cl => ({v:cl,t:cl})));
+  topRow.appendChild(fieldSelect('Class', classOpts, attSel.cls, v => { attSel.cls = v; renderTab(); }));
+  c.appendChild(topRow);
+
+  const hostelTabs = el('<div style="display:flex;gap:8px;margin-bottom:16px;"></div>');
+  ['Boys', 'Girls'].forEach(h => {
+    const b = el(`<button class="btn ${attSel.hostel===h ? '' : 'btn-secondary'}" style="flex:1;">${h}\u2019s Hostel</button>`);
+    b.onclick = () => { attSel.hostel = h; renderTab(); };
+    hostelTabs.appendChild(b);
+  });
+  c.appendChild(hostelTabs);
+
+  let students = STATE.students.filter(s => hostelTypeFor(s.Gender) === attSel.hostel);
+  if (attSel.cls) students = students.filter(s => s.Class === attSel.cls);
+  students = sortByName(students);
+
+  if (!students.length) {
+    c.appendChild(el('<div class="empty">No students found for this hostel/class. Make sure the Students tab has a Gender column filled in (M or F).</div>'));
+    return;
+  }
+
+  loadAttDraftForDate(students, attSel.date);
+
+  const card = el('<div class="card"></div>');
+  const summaryLine = el('<div class="empty" style="margin-bottom:10px;"></div>');
+  function updateSummary() {
+    const present = Object.values(attDraft).filter(v => v === 'Present').length;
+    summaryLine.textContent = `${students.length} students \u00b7 ${present} present, ${students.length - present} absent`;
+  }
+  updateSummary();
+  card.appendChild(summaryLine);
+
+  const list = el('<div class="row-list" style="max-height:520px;"></div>');
+  students.forEach(s => {
+    const row = el(`<div class="row-item"></div>`);
+    const top = el(`<div class="top" style="align-items:center;"><span>${s.Name} \u2014 ${s.Class}</span></div>`);
+    const btnGroup = el('<div style="display:flex;gap:6px;"></div>');
+    const presentBtn = el('<button class="btn btn-small">Present</button>');
+    const absentBtn = el('<button class="btn btn-small btn-secondary">Absent</button>');
+    function refreshBtns() {
+      const isPresent = attDraft[s.ID] === 'Present';
+      presentBtn.className = 'btn btn-small' + (isPresent ? '' : ' btn-secondary');
+      absentBtn.className = 'btn btn-small' + (!isPresent ? '' : ' btn-secondary');
+    }
+    presentBtn.onclick = () => { attDraft[s.ID] = 'Present'; refreshBtns(); updateSummary(); };
+    absentBtn.onclick = () => { attDraft[s.ID] = 'Absent'; refreshBtns(); updateSummary(); };
+    refreshBtns();
+    btnGroup.appendChild(presentBtn); btnGroup.appendChild(absentBtn);
+    top.appendChild(btnGroup);
+    row.appendChild(top);
+    list.appendChild(row);
+  });
+  card.appendChild(list);
+
+  const errBox = el('<div></div>');
+  card.appendChild(errBox);
+  const saveBtn = el('<button class="btn" style="width:100%;margin-top:14px;">Save attendance</button>');
+  saveBtn.onclick = async () => {
+    errBox.innerHTML = '';
+    if (!attSel.date.trim()) return errBox.appendChild(el('<div class="error-text">Enter a date.</div>'));
+    saveBtn.disabled = true; saveBtn.textContent = 'Saving...';
+    const entries = students.map(s => ({
+      studentId: s.ID, studentName: s.Name, cls: s.Class, gender: s.Gender, hostelType: attSel.hostel, status: attDraft[s.ID],
+    }));
+    const res = await apiPost('markAttendance', { date: attSel.date, markedBy: STATE.user.username, entries });
+    saveBtn.disabled = false; saveBtn.textContent = 'Save attendance';
+    if (res.ok) {
+      entries.forEach(en => {
+        const idx = STATE.attendance.findIndex(a => a.Date === attSel.date && a.StudentID === en.studentId);
+        const rec = { Date: attSel.date, StudentID: en.studentId, StudentName: en.studentName, Class: en.cls, Gender: en.gender, HostelType: en.hostelType, Status: en.status, MarkedBy: STATE.user.username };
+        if (idx >= 0) STATE.attendance[idx] = { ...STATE.attendance[idx], ...rec };
+        else STATE.attendance.push(rec);
+      });
+      toast('Attendance saved for ' + attSel.date);
+    } else {
+      errBox.appendChild(el('<div class="error-text">' + (res.error||'Could not save') + '</div>'));
+    }
+  };
+  card.appendChild(saveBtn);
+  c.appendChild(card);
+}
+
 // ---------------- LOG ENTRY ----------------
-let logSel = { room: 1, studentId: '', subject: '', chapter: '', teacherId: '', testType: 'Oral', marks: '', maxMarks: '10' };
+let logSel = { cls: '', studentId: '', subject: '', chapter: '', teacherId: '', testType: 'Oral', marks: '', maxMarks: '10' };
+
+function classList() {
+  return Array.from(new Set(STATE.students.map(s => s.Class))).sort((a, b) => {
+    const na = parseInt(a.replace(/[^0-9]/g, '')), nb = parseInt(b.replace(/[^0-9]/g, ''));
+    if (!isNaN(na) && !isNaN(nb)) return na - nb;
+    return a.localeCompare(b);
+  });
+}
 
 function renderLogEntry(c) {
   const grid = el('<div class="grid2"></div>');
   const form = el('<div class="card"><div class="card-title">New session entry</div></div>');
   const student = STATE.students.find(s => s.ID === logSel.studentId);
-  const subjOptions = studentSubjects(student);
-  const chapOptions = student ? chaptersFor(student.Class, logSel.subject) : [];
-  const roomTeachers = STATE.teachers.filter(t => String(t.Room) === String(logSel.room));
+  const subjOptions = logSel.cls ? subjectsForClass(logSel.cls) : [];
+  const chapOptions = (logSel.cls && logSel.subject) ? chaptersFor(logSel.cls, logSel.subject) : [];
 
-  form.appendChild(fieldSelect('Room', [1,2,3,4].map(r => ({v:r, t:'Room '+r})), logSel.room, v => { logSel.room = Number(v); logSel.studentId=''; renderTab(); }));
+  form.appendChild(fieldSelect('Class',
+    [{v:'',t:'Select a class...'}].concat(classList().map(cl => ({v:cl, t:cl}))),
+    logSel.cls, v => { logSel.cls = v; logSel.studentId=''; logSel.subject=''; logSel.chapter=''; renderTab(); }
+  ));
 
-  const roomStudents = STATE.students.filter(s => String(s.Room) === String(logSel.room))
-    .sort((a,b) => (a.Class+a.Name).localeCompare(b.Class+b.Name));
+  const classStudents = logSel.cls
+    ? STATE.students.filter(s => s.Class === logSel.cls).sort((a,b) => a.Name.localeCompare(b.Name))
+    : [];
   form.appendChild(fieldSelect('Student',
-    [{v:'',t:'Select a student...'}].concat(roomStudents.map(s => ({v:s.ID, t: s.Name+' \u2014 '+s.Class+' ('+s.Tier+')'}))),
-    logSel.studentId, v => { logSel.studentId = v; logSel.subject=''; logSel.chapter=''; renderTab(); }
+    [{v:'',t: logSel.cls ? 'Select a student...' : 'Pick a class first'}].concat(classStudents.map(s => ({v:s.ID, t: s.Name+' \u2014 Room '+s.Room+' ('+s.Tier+')'}))),
+    logSel.studentId, v => { logSel.studentId = v; renderTab(); }
   ));
 
   form.appendChild(fieldSelect('Subject',
-    [{v:'',t:'Select a subject...'}].concat(subjOptions.map(s => ({v:s,t:s}))),
+    [{v:'',t: logSel.cls ? 'Select a subject...' : 'Pick a class first'}].concat(subjOptions.map(s => ({v:s,t:s}))),
     logSel.subject, v => { logSel.subject = v; logSel.chapter=''; renderTab(); }
   ));
+  if (logSel.cls && subjOptions.length === 0) {
+    form.appendChild(el('<div class="empty">No subjects loaded for this class yet \u2014 upload your lesson plan under Subjects & Chapters.</div>'));
+  }
 
   if (chapOptions.length) {
     form.appendChild(fieldSelect('Chapter',
@@ -539,13 +680,17 @@ function renderLogEntry(c) {
     const f = field('Chapter number', '<input type="text" id="chapterInput" placeholder="e.g. 4" value="'+logSel.chapter+'">');
     form.appendChild(f);
     setTimeout(() => { const i=document.getElementById('chapterInput'); if(i) i.oninput = e => logSel.chapter = e.target.value; }, 0);
+    if (logSel.cls && logSel.subject) {
+      form.appendChild(el('<div class="empty" style="margin-top:-8px;">No chapters loaded for this class+subject yet \u2014 typing free text for now.</div>'));
+    }
   }
 
+  const allTeachers = STATE.teachers.slice().sort((a,b) => a.Name.localeCompare(b.Name));
   form.appendChild(fieldSelect('Teacher on duty',
-    [{v:'',t:'Select a teacher...'}].concat(roomTeachers.map(t => ({v:t.ID, t:t.Name+' ('+t.Subject+', '+t.Timing+')'}))),
+    [{v:'',t:'Select a teacher...'}].concat(allTeachers.map(t => ({v:t.ID, t:t.Name+' ('+t.Subject+', Room '+t.Room+')'}))),
     logSel.teacherId, v => logSel.teacherId = v
   ));
-  if (roomTeachers.length === 0) form.appendChild(el('<div class="empty">No teachers assigned to this room yet \u2014 add one under Teachers.</div>'));
+  if (allTeachers.length === 0) form.appendChild(el('<div class="empty">No teachers added yet \u2014 add one under Teachers.</div>'));
 
   form.appendChild(fieldSelect('Test type', [{v:'Oral',t:'Oral'},{v:'Written',t:'Written'}], logSel.testType, v => logSel.testType = v));
 
@@ -577,7 +722,7 @@ function renderLogEntry(c) {
     const te = STATE.teachers.find(t => t.ID === logSel.teacherId);
     btn.disabled = true; btn.textContent = 'Saving...';
     const res = await apiPost('addRecord', {
-      date: todayStr(), room: logSel.room, studentId: st.ID, studentName: st.Name, studentClass: st.Class,
+      date: todayStr(), room: st.Room, studentId: st.ID, studentName: st.Name, studentClass: st.Class,
       subject: logSel.subject, chapter: logSel.chapter, teacherId: te.ID, teacherName: te.Name,
       testType: logSel.testType, marks: Number(logSel.marks), maxMarks: Number(logSel.maxMarks),
     });
@@ -720,7 +865,103 @@ function renderSubjects(c) {
   grid.appendChild(addCard); grid.appendChild(listCard);
   c.appendChild(grid);
 
-  const bulkCard = el('<div class="card" style="margin-top:20px;"><div class="card-title">Bulk-update chapters</div></div>');
+  const excelCard = el('<div class="card" style="margin-top:20px;"><div class="card-title">Upload lesson plan (Excel)</div></div>');
+  excelCard.appendChild(el(`<div class="empty" style="margin-top:-8px;">Upload your lesson plan file exactly as-is \u2014 the one with columns <code>Class</code>, <code>Subject</code>, <code>Chapter No</code>, <code>Chapter Name</code> (and optionally <code>Page No</code>, which is ignored). This fills in both Subjects and Chapters for every class in the file automatically, replacing only the class+subject pairs the file actually contains.</div>`));
+  const fileInput = el('<input type="file" id="lessonPlanFile" accept=".xlsx,.xls">');
+  excelCard.appendChild(field('Lesson plan file (.xlsx)', ''));
+  excelCard.querySelector('label.field').appendChild(fileInput);
+  const previewBox = el('<div class="empty" style="margin-top:8px;"></div>');
+  excelCard.appendChild(previewBox);
+  const excelErr = el('<div></div>');
+  excelCard.appendChild(excelErr);
+  const excelBtn = el('<button class="btn" style="margin-top:10px;" disabled>Choose a file first</button>');
+  excelCard.appendChild(excelBtn);
+
+  let parsedRows = null;
+
+  function normalizeClass(raw) {
+    const s = String(raw).trim();
+    if (/^\d+$/.test(s)) return 'Class ' + s;
+    if (/^class\s*\d+$/i.test(s)) return 'Class ' + s.replace(/[^0-9]/g, '');
+    return s; // LKG, UKG, or already-formatted values pass through
+  }
+  function normalizeChapterNo(raw) {
+    const m = String(raw).match(/\d+/);
+    return m ? m[0] : String(raw).trim();
+  }
+
+  fileInput.onchange = () => {
+    excelErr.innerHTML = '';
+    previewBox.textContent = '';
+    parsedRows = null;
+    excelBtn.disabled = true;
+    excelBtn.textContent = 'Choose a file first';
+    const file = fileInput.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const wb = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
+        const sheet = wb.Sheets[wb.SheetNames[0]];
+        const json = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+        if (!json.length) throw new Error('The file has no data rows.');
+        const first = json[0];
+        const hasCols = ['Class', 'Subject', 'Chapter No', 'Chapter Name'].every(k => k in first);
+        if (!hasCols) throw new Error('Expected columns Class, Subject, Chapter No, Chapter Name \u2014 check this is the right file.');
+        parsedRows = json
+          .filter(r => String(r['Class']).trim() && String(r['Subject']).trim())
+          .map(r => ({
+            cls: normalizeClass(r['Class']),
+            subject: String(r['Subject']).trim(),
+            chapterNo: normalizeChapterNo(r['Chapter No']),
+            chapterName: String(r['Chapter Name']).trim(),
+          }));
+        const classCount = new Set(parsedRows.map(r => r.cls)).size;
+        const subjPairs = new Set(parsedRows.map(r => r.cls + '||' + r.subject)).size;
+        previewBox.textContent = `Found ${parsedRows.length} chapters across ${subjPairs} class+subject combinations in ${classCount} classes. Ready to upload.`;
+        excelBtn.disabled = false;
+        excelBtn.textContent = 'Upload lesson plan';
+      } catch (err) {
+        excelErr.innerHTML = '';
+        excelErr.appendChild(el('<div class="error-text">' + err.message + '</div>'));
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
+  excelBtn.onclick = async () => {
+    if (!parsedRows || !parsedRows.length) return;
+    excelErr.innerHTML = '';
+    excelBtn.disabled = true;
+    excelBtn.textContent = 'Uploading subjects...';
+    const subjectPairs = Array.from(new Set(parsedRows.map(r => r.cls + '||' + r.subject)))
+      .map(key => { const [cls, subject] = key.split('||'); return { cls, subject }; });
+    const subjRes = await apiPost('bulkSubjects', { rows: subjectPairs });
+    if (!subjRes.ok) {
+      excelErr.appendChild(el('<div class="error-text">Subject upload failed: ' + (subjRes.error||'try again') + '</div>'));
+      excelBtn.disabled = false; excelBtn.textContent = 'Upload lesson plan';
+      return;
+    }
+    excelBtn.textContent = 'Uploading chapters (this can take a minute for a large file)...';
+    const chapRes = await apiPost('bulkChapters', { rows: parsedRows });
+    excelBtn.disabled = false; excelBtn.textContent = 'Upload lesson plan';
+    if (chapRes.ok) {
+      const touched = new Set(parsedRows.map(r => r.cls + '||' + r.subject));
+      STATE.subjects = STATE.subjects.filter(s => !touched.has(s.Class + '||' + s.Subject))
+        .concat(subjectPairs);
+      STATE.chapters = STATE.chapters.filter(ch => !touched.has(ch.Class + '||' + ch.Subject))
+        .concat(parsedRows.map(r => ({ Class: r.cls, Subject: r.subject, ChapterNo: r.chapterNo, ChapterName: r.chapterName })));
+      toast(`Lesson plan uploaded \u2014 ${chapRes.count} chapters, ${subjRes.added} new subjects`);
+      fileInput.value = ''; parsedRows = null; previewBox.textContent = '';
+      renderTab();
+    } else {
+      excelErr.appendChild(el('<div class="error-text">Chapter upload failed: ' + (chapRes.error||'try again') + '</div>'));
+    }
+  };
+
+  c.appendChild(excelCard);
+
+  const bulkCard = el('<div class="card" style="margin-top:20px;"><div class="card-title">Or paste chapters manually</div></div>');
   bulkCard.appendChild(el(`<div class="empty" style="margin-top:-8px;">One chapter per line, format: <code>Class | Subject | Chapter No | Chapter Name</code><br>Example: <code>Class 8 | Hindi | 1 | \u0915\u092c\u0940\u0930 \u0915\u0940 \u0938\u093e\u0916\u093f\u092f\u093e\u0902</code><br>Uploading replaces existing chapters only for the Class+Subject pairs found in your paste \u2014 other subjects are untouched.</div>`));
   const ta = el('<textarea placeholder="Class 8 | Hindi | 1 | Chapter name here\nClass 8 | Hindi | 2 | Next chapter"></textarea>');
   ta.value = bulkText;
@@ -768,7 +1009,7 @@ function renderStudentDash(c) {
   roomSel.style.minWidth = '140px';
   top.appendChild(roomSel);
 
-  const roomStudents = STATE.students.filter(s => String(s.Room) === String(studentDashSel.room)).sort((a,b)=>(a.Class+a.Name).localeCompare(b.Class+b.Name));
+  const roomStudents = sortByName(STATE.students.filter(s => String(s.Room) === String(studentDashSel.room)));
   const stuSel = fieldSelect('', [{v:'',t:'Select a student...'}].concat(roomStudents.map(s=>({v:s.ID,t:s.Name+' \u2014 '+s.Class}))), studentDashSel.studentId, v => { studentDashSel.studentId = v; renderTab(); });
   stuSel.style.flex = '1';
   top.appendChild(stuSel);
@@ -906,6 +1147,177 @@ function renderWeekly(c) {
       options: { scales: { y: { min: 0, max: 100 } } },
     });
   }, 0);
+}
+
+// ---------------- REPORTS (admin only) ----------------
+let repSel = { period: 'today', customDate: todayStr(), room: '', cls: '', subject: '', teacherId: '' };
+let repRoomChart = null, repTeacherChart = null;
+
+function shiftDate(dateStr, days) {
+  const d = new Date(dateStr + 'T00:00:00');
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function daysBetween(a, b) {
+  const da = new Date(a + 'T00:00:00'), db = new Date(b + 'T00:00:00');
+  return Math.round((db - da) / 86400000);
+}
+function periodRange(period, customDate) {
+  const today = todayStr();
+  if (period === 'today') return { start: today, end: today, label: 'Today (' + today + ')' };
+  if (period === 'week') return { start: mondayOf(today), end: today, label: 'This week (' + mondayOf(today) + ' \u2192 ' + today + ')' };
+  if (period === 'month') return { start: today.slice(0, 8) + '01', end: today, label: 'This month, to date (' + today.slice(0, 8) + '01 \u2192 ' + today + ')' };
+  return { start: customDate, end: customDate, label: customDate };
+}
+function previousRange(range) {
+  const len = daysBetween(range.start, range.end) + 1;
+  const prevEnd = shiftDate(range.start, -1);
+  const prevStart = shiftDate(prevEnd, -(len - 1));
+  return { start: prevStart, end: prevEnd };
+}
+function inRange(dateStr, range) { return dateStr >= range.start && dateStr <= range.end; }
+
+function applyFilters(records, f) {
+  return records.filter(r =>
+    (!f.room || String(r.Room) === String(f.room)) &&
+    (!f.cls || r.Class === f.cls) &&
+    (!f.subject || r.Subject === f.subject) &&
+    (!f.teacherId || r.TeacherID === f.teacherId)
+  );
+}
+function avgPct(records) { return records.length ? Math.round(records.reduce((s, r) => s + pct(r), 0) / records.length) : null; }
+function trendArrow(cur, prev) {
+  if (cur === null || prev === null) return { txt: '\u2014', color: '#9ca3af' };
+  const diff = cur - prev;
+  if (Math.abs(diff) < 1) return { txt: '\u2014 steady', color: '#6b7280' };
+  if (diff > 0) return { txt: '\u25b2 +' + diff + '%', color: '#166534' };
+  return { txt: '\u25bc ' + diff + '%', color: '#991b1b' };
+}
+
+function renderReports(c) {
+  if (!isAdmin()) { c.appendChild(el('<div class="empty">Reports are only visible to admin accounts.</div>')); return; }
+
+  c.appendChild(el('<div class="empty" style="margin-bottom:14px;">Pick a period and, optionally, narrow it down by room, class, subject, or teacher \u2014 every table and chart below respects these filters.</div>'));
+
+  // period selector
+  const periodRow = el('<div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;"></div>');
+  [['today','Today'],['week','This week'],['month','This month'],['custom','Pick a date']].forEach(([id,label]) => {
+    const b = el(`<button class="btn btn-small ${repSel.period===id ? '' : 'btn-secondary'}">${label}</button>`);
+    b.onclick = () => { repSel.period = id; renderTab(); };
+    periodRow.appendChild(b);
+  });
+  c.appendChild(periodRow);
+
+  if (repSel.period === 'custom') {
+    const dWrap = el('<div style="max-width:220px;margin-bottom:14px;"></div>');
+    dWrap.appendChild(field('Date', '<input type="text" id="repDate" placeholder="YYYY-MM-DD" value="'+repSel.customDate+'">'));
+    c.appendChild(dWrap);
+    setTimeout(() => { document.getElementById('repDate').oninput = e => { repSel.customDate = e.target.value; renderTab(); }; }, 0);
+  }
+
+  // filters
+  const filterGrid = el('<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:18px;"></div>');
+  filterGrid.style.gridTemplateColumns = 'repeat(auto-fit, minmax(140px, 1fr))';
+  filterGrid.appendChild(fieldSelect('Room', [{v:'',t:'All rooms'}].concat([1,2,3,4].map(r=>({v:r,t:'Room '+r}))), repSel.room, v => { repSel.room = v; renderTab(); }));
+  filterGrid.appendChild(fieldSelect('Class', [{v:'',t:'All classes'}].concat(classList().map(cl=>({v:cl,t:cl}))), repSel.cls, v => { repSel.cls = v; renderTab(); }));
+  const allSubjects = Array.from(new Set(STATE.subjects.map(s => s.Subject))).sort();
+  filterGrid.appendChild(fieldSelect('Subject', [{v:'',t:'All subjects'}].concat(allSubjects.map(s=>({v:s,t:s}))), repSel.subject, v => { repSel.subject = v; renderTab(); }));
+  filterGrid.appendChild(fieldSelect('Teacher', [{v:'',t:'All teachers'}].concat(sortByName(STATE.teachers).map(t=>({v:t.ID,t:t.Name}))), repSel.teacherId, v => { repSel.teacherId = v; renderTab(); }));
+  c.appendChild(filterGrid);
+
+  const range = periodRange(repSel.period, repSel.customDate);
+  const prevRange = previousRange(range);
+  const curRecords = applyFilters(STATE.records.filter(r => inRange(r.Date, range)), repSel);
+  const prevRecords = applyFilters(STATE.records.filter(r => inRange(r.Date, prevRange)), repSel);
+
+  // summary
+  const summaryCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+  summaryCard.appendChild(el('<div class="card-title">' + range.label + '</div>'));
+  const curAvg = avgPct(curRecords), prevAvg = avgPct(prevRecords);
+  const uniqueStudents = new Set(curRecords.map(r => r.StudentID)).size;
+  summaryCard.appendChild(el(`<div class="stat-grid">
+    <div class="stat"><div class="label">Sessions logged</div><div class="value">${curRecords.length}</div></div>
+    <div class="stat"><div class="label">Students tested</div><div class="value">${uniqueStudents}</div></div>
+    <div class="stat"><div class="label">Average score</div><div class="value">${curAvg!==null?curAvg+'%':'\u2014'}</div></div>
+  </div>`));
+  const tr = trendArrow(curAvg, prevAvg);
+  summaryCard.appendChild(el(`<div style="font-size:12.5px;color:${tr.color};font-weight:600;">${tr.txt} vs. the previous ${daysBetween(range.start,range.end)+1}-day period (${prevRange.start} \u2192 ${prevRange.end})</div>`));
+  c.appendChild(summaryCard);
+
+  if (!curRecords.length) {
+    c.appendChild(el('<div class="empty">No sessions logged in this period yet (with the current filters).</div>'));
+  } else {
+    // room comparison
+    const roomCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+    roomCard.appendChild(el('<div class="card-title">Room comparison</div>'));
+    const roomRows = [1,2,3,4].map(r => {
+      const cur = curRecords.filter(x => String(x.Room) === String(r));
+      const prev = prevRecords.filter(x => String(x.Room) === String(r));
+      return { room: r, curAvg: avgPct(cur), prevAvg: avgPct(prev), n: cur.length };
+    }).filter(x => x.n > 0).sort((a,b) => (b.curAvg||0) - (a.curAvg||0));
+    const roomTable = el('<div></div>');
+    roomRows.forEach((rr, i) => {
+      const t = trendArrow(rr.curAvg, rr.prevAvg);
+      roomTable.appendChild(el(`<div class="row-item"><div class="top"><span>#${i+1} \u2014 Room ${rr.room} (${rr.n} sessions)</span><span>${rr.curAvg}% <span style="color:${t.color};font-weight:600;margin-left:6px;">${t.txt}</span></span></div></div>`));
+    });
+    roomCard.appendChild(roomTable);
+    if (roomRows.length) {
+      roomCard.appendChild(el(`<div class="empty" style="margin-top:8px;">${roomRows[0].room !== undefined ? 'Room ' + roomRows[0].room + ' is performing best this period' + (roomRows.length>1 ? '; Room ' + roomRows[roomRows.length-1].room + ' needs the most attention.' : '.') : ''}</div>`));
+    }
+    c.appendChild(roomCard);
+
+    // teacher comparison
+    const teacherCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+    teacherCard.appendChild(el('<div class="card-title">Teacher comparison</div>'));
+    const teacherIds = Array.from(new Set(curRecords.map(r => r.TeacherID)));
+    const teacherRows = teacherIds.map(tid => {
+      const t = STATE.teachers.find(x => x.ID === tid);
+      const cur = curRecords.filter(x => x.TeacherID === tid);
+      const prev = prevRecords.filter(x => x.TeacherID === tid);
+      return { name: t ? t.Name : 'Unknown', curAvg: avgPct(cur), prevAvg: avgPct(prev), n: cur.length };
+    }).sort((a,b) => (b.curAvg||0) - (a.curAvg||0));
+    const teacherTable = el('<div></div>');
+    teacherRows.forEach((tr2, i) => {
+      const t = trendArrow(tr2.curAvg, tr2.prevAvg);
+      teacherTable.appendChild(el(`<div class="row-item"><div class="top"><span>#${i+1} \u2014 ${tr2.name} (${tr2.n} sessions)</span><span>${tr2.curAvg}% <span style="color:${t.color};font-weight:600;margin-left:6px;">${t.txt}</span></span></div></div>`));
+    });
+    teacherCard.appendChild(teacherTable);
+    c.appendChild(teacherCard);
+
+    // weak students this period
+    const weakCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+    weakCard.appendChild(el('<div class="card-title">Students needing attention this period</div>'));
+    const byStudent = {};
+    curRecords.forEach(r => { (byStudent[r.StudentID] = byStudent[r.StudentID] || []).push(r); });
+    const studentRows = Object.entries(byStudent).map(([sid, recs]) => ({
+      name: recs[0].StudentName, cls: recs[0].Class, room: recs[0].Room, avg: avgPct(recs), n: recs.length,
+    })).filter(x => x.avg !== null && x.avg < 40).sort((a,b) => a.avg - b.avg);
+    if (!studentRows.length) {
+      weakCard.appendChild(el('<div class="empty">No students below 40% average this period \u2014 nice.</div>'));
+    } else {
+      studentRows.forEach(sr => {
+        weakCard.appendChild(el(`<div class="row-item"><div class="top"><span>${sr.name} \u2014 ${sr.cls}, Room ${sr.room}</span><span style="color:#991b1b;font-weight:600;">${sr.avg}% (${sr.n} session${sr.n===1?'':'s'})</span></div></div>`));
+      });
+    }
+    c.appendChild(weakCard);
+  }
+
+  // attendance summary for period
+  const attRecs = STATE.attendance.filter(a => inRange(a.Date, range) && (!repSel.cls || a.Class === repSel.cls));
+  const attCard = el('<div class="card"></div>');
+  attCard.appendChild(el('<div class="card-title">Attendance summary</div>'));
+  if (!attRecs.length) {
+    attCard.appendChild(el('<div class="empty">No attendance marked in this period yet.</div>'));
+  } else {
+    ['Boys', 'Girls'].forEach(h => {
+      const hRecs = attRecs.filter(a => a.HostelType === h);
+      if (!hRecs.length) return;
+      const present = hRecs.filter(a => a.Status === 'Present').length;
+      const rate = Math.round((present / hRecs.length) * 100);
+      attCard.appendChild(el(`<div class="row-item"><div class="top"><span>${h}\u2019s Hostel</span><span>${present}/${hRecs.length} present (${rate}%)</span></div></div>`));
+    });
+  }
+  c.appendChild(attCard);
 }
 
 // ---------------- Boot ----------------
