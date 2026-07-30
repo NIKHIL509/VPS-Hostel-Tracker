@@ -381,7 +381,8 @@ function badge(tier) {
   return `<span class="badge ${cls}">${tier || 'No data'}</span>`;
 }
 function mondayOf(dateStr) {
-  const d = new Date(dateStr + 'T00:00:00');
+  const d = new Date(String(dateStr || '') + 'T00:00:00');
+  if (isNaN(d.getTime())) return null; // blank/malformed date in the sheet — caller should skip it
   const day = (d.getDay() + 6) % 7; // 0 = Monday
   d.setDate(d.getDate() - day);
   return d.toISOString().slice(0, 10);
@@ -1150,7 +1151,14 @@ function renderWeekly(c) {
 
   if (!STATE.records.length) { c.appendChild(el('<div class="empty">No sessions logged yet \u2014 trends will appear once entries start coming in.</div>')); return; }
 
-  const weeks = Array.from(new Set(STATE.records.map(r => mondayOf(r.Date)))).sort();
+  const validRecords = STATE.records.filter(r => mondayOf(r.Date) !== null);
+  const skipped = STATE.records.length - validRecords.length;
+  if (skipped > 0) {
+    c.appendChild(el(`<div class="empty" style="margin-bottom:10px;">${skipped} record${skipped===1?'':'s'} skipped in this chart because of a blank or unreadable Date value \u2014 worth checking the Records tab.</div>`));
+  }
+  if (!validRecords.length) { c.appendChild(el('<div class="empty">No sessions with a usable date yet \u2014 trends will appear once entries start coming in.</div>')); return; }
+
+  const weeks = Array.from(new Set(validRecords.map(r => mondayOf(r.Date)))).sort();
 
   const roomCard = el('<div class="card" style="margin-bottom:20px;"><div class="card-title">Weekly average by room</div><div class="chart-wrap"><canvas id="roomChartCanvas"></canvas></div></div>');
   c.appendChild(roomCard);
@@ -1161,18 +1169,18 @@ function renderWeekly(c) {
   const roomDatasets = [1,2,3,4].map(r => ({
     label: 'Room ' + r,
     data: weeks.map(wk => {
-      const recs = STATE.records.filter(rec => String(rec.Room) === String(r) && mondayOf(rec.Date) === wk);
+      const recs = validRecords.filter(rec => String(rec.Room) === String(r) && mondayOf(rec.Date) === wk);
       return avgOfValid(recs.map(pct));
     }),
     borderColor: roomColors[r], backgroundColor: roomColors[r], tension: 0.25, spanGaps: true,
   }));
 
-  const teacherNames = Array.from(new Set(STATE.records.map(r => r.TeacherName)));
+  const teacherNames = Array.from(new Set(validRecords.map(r => r.TeacherName)));
   const palette = ['#0d2149','#a41e22','#c9a227','#0f766e','#7c3aed','#db2777','#2563eb','#16a34a'];
   const teacherDatasets = teacherNames.map((name, i) => ({
     label: name,
     data: weeks.map(wk => {
-      const recs = STATE.records.filter(rec => rec.TeacherName === name && mondayOf(rec.Date) === wk);
+      const recs = validRecords.filter(rec => rec.TeacherName === name && mondayOf(rec.Date) === wk);
       return avgOfValid(recs.map(pct));
     }),
     borderColor: palette[i % palette.length], backgroundColor: palette[i % palette.length], tension: 0.25, spanGaps: true,
@@ -1197,12 +1205,14 @@ let repSel = { period: 'today', customDate: todayStr(), room: '', cls: '', subje
 let repRoomChart = null, repTeacherChart = null;
 
 function shiftDate(dateStr, days) {
-  const d = new Date(dateStr + 'T00:00:00');
+  const d = new Date(String(dateStr || '') + 'T00:00:00');
+  if (isNaN(d.getTime())) return todayStr(); // bad input (e.g. a mistyped custom date) — fall back rather than crash
   d.setDate(d.getDate() + days);
   return d.toISOString().slice(0, 10);
 }
 function daysBetween(a, b) {
-  const da = new Date(a + 'T00:00:00'), db = new Date(b + 'T00:00:00');
+  const da = new Date(String(a || '') + 'T00:00:00'), db = new Date(String(b || '') + 'T00:00:00');
+  if (isNaN(da.getTime()) || isNaN(db.getTime())) return 0;
   return Math.round((db - da) / 86400000);
 }
 function periodRange(period, customDate) {
