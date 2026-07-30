@@ -234,20 +234,35 @@ let STATE = {
 };
 
 // ---------------- API helpers ----------------
+// Both helpers ALWAYS resolve (never throw) so a network hiccup or a bad
+// response from Apps Script shows an error message instead of leaving a
+// button stuck on "Saving..." forever with nothing visibly wrong.
 async function apiGet(action, params) {
-  const url = new URL(SCRIPT_URL);
-  url.searchParams.set('action', action);
-  Object.entries(params || {}).forEach(([k, v]) => url.searchParams.set(k, v));
-  const res = await fetch(url.toString());
-  return res.json();
+  try {
+    const url = new URL(SCRIPT_URL);
+    url.searchParams.set('action', action);
+    Object.entries(params || {}).forEach(([k, v]) => url.searchParams.set(k, v));
+    const res = await fetch(url.toString());
+    const text = await res.text();
+    try { return JSON.parse(text); }
+    catch (e) { return { ok: false, error: 'Server did not return valid data. Raw response: ' + text.slice(0, 200) }; }
+  } catch (e) {
+    return { ok: false, error: 'Network error \u2014 could not reach the server (' + e.message + ')' };
+  }
 }
 async function apiPost(action, payload) {
-  const res = await fetch(SCRIPT_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action, ...payload }),
-  });
-  return res.json();
+  try {
+    const res = await fetch(SCRIPT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action, ...payload }),
+    });
+    const text = await res.text();
+    try { return JSON.parse(text); }
+    catch (e) { return { ok: false, error: 'Server did not return valid data. Raw response: ' + text.slice(0, 200) }; }
+  } catch (e) {
+    return { ok: false, error: 'Network error \u2014 could not reach the server (' + e.message + ')' };
+  }
 }
 
 // ---------------- Auth ----------------
@@ -341,8 +356,17 @@ function chaptersFor(cls, subject) {
   return STATE.chapters.filter(c => c.Class === cls && c.Subject === subject)
     .sort((a, b) => Number(a.ChapterNo) - Number(b.ChapterNo));
 }
-function pct(rec) { return Math.round((Number(rec.Marks) / Number(rec.MaxMarks)) * 100); }
-function pctColor(p) { return p < 40 ? '#991b1b' : p < 60 ? '#92400e' : '#166534'; }
+function pct(rec) {
+  const m = Number(rec.Marks), mm = Number(rec.MaxMarks);
+  if (!isFinite(m) || !isFinite(mm) || mm <= 0) return null;
+  return Math.round((m / mm) * 100);
+}
+function pctColor(p) { return p === null ? '#9ca3af' : p < 40 ? '#991b1b' : p < 60 ? '#92400e' : '#166534'; }
+function pctText(p) { return p === null ? '\u2014 (no marks)' : p + '%'; }
+function avgOfValid(nums) {
+  const valid = nums.filter(n => n !== null && isFinite(n));
+  return valid.length ? Math.round(valid.reduce((s, n) => s + n, 0) / valid.length) : null;
+}
 function hostelTypeFor(gender) {
   const g = String(gender || '').trim().toUpperCase();
   if (g === 'M' || g === 'MALE') return 'Boys';
@@ -398,15 +422,25 @@ function renderTabs() {
 function renderTab() {
   const c = document.getElementById('content');
   c.innerHTML = '';
-  if (STATE.tab === 'duty') return renderDuty(c);
-  if (STATE.tab === 'log') return renderLogEntry(c);
-  if (STATE.tab === 'attendance') return renderAttendance(c);
-  if (STATE.tab === 'teachers') return renderTeachers(c);
-  if (STATE.tab === 'subjects') return renderSubjects(c);
-  if (STATE.tab === 'student') return renderStudentDash(c);
-  if (STATE.tab === 'teacherdash') return renderTeacherDash(c);
-  if (STATE.tab === 'weekly') return renderWeekly(c);
-  if (STATE.tab === 'reports') return renderReports(c);
+  try {
+    if (STATE.tab === 'duty') return renderDuty(c);
+    if (STATE.tab === 'log') return renderLogEntry(c);
+    if (STATE.tab === 'attendance') return renderAttendance(c);
+    if (STATE.tab === 'teachers') return renderTeachers(c);
+    if (STATE.tab === 'subjects') return renderSubjects(c);
+    if (STATE.tab === 'student') return renderStudentDash(c);
+    if (STATE.tab === 'teacherdash') return renderTeacherDash(c);
+    if (STATE.tab === 'weekly') return renderWeekly(c);
+    if (STATE.tab === 'reports') return renderReports(c);
+  } catch (err) {
+    c.innerHTML = '';
+    c.appendChild(el(
+      '<div class="card"><div class="card-title" style="color:#991b1b;">Something went wrong showing this tab</div>' +
+      '<div class="empty">' + (err && err.message ? err.message : String(err)) + '</div>' +
+      '<div class="empty" style="margin-top:6px;">Screenshot this and send it over \u2014 it tells us exactly what to fix.</div></div>'
+    ));
+    console.error('renderTab error on tab', STATE.tab, err);
+  }
 }
 
 // ---------------- DUTY SCHEDULE ----------------
@@ -725,6 +759,7 @@ function renderLogEntry(c) {
       date: todayStr(), room: st.Room, studentId: st.ID, studentName: st.Name, studentClass: st.Class,
       subject: logSel.subject, chapter: logSel.chapter, teacherId: te.ID, teacherName: te.Name,
       testType: logSel.testType, marks: Number(logSel.marks), maxMarks: Number(logSel.maxMarks),
+      loggedBy: STATE.user.username,
     });
     btn.disabled = false; btn.textContent = 'Save entry';
     if (res.ok) {
@@ -739,15 +774,18 @@ function renderLogEntry(c) {
   form.appendChild(btn);
 
   const recent = el('<div class="card"><div class="card-title"></div></div>');
-  recent.querySelector('.card-title').textContent = 'Recent entries \u2014 Room ' + logSel.room;
+  recent.querySelector('.card-title').textContent = logSel.cls ? ('Recent entries \u2014 ' + logSel.cls) : 'Recent entries';
   const list = el('<div class="row-list"></div>');
-  const roomRecords = STATE.records.filter(r => String(r.Room) === String(logSel.room));
-  if (roomRecords.length === 0) list.appendChild(el('<div class="empty">No sessions logged for this room yet.</div>'));
-  roomRecords.forEach(r => {
+  const classRecords = logSel.cls
+    ? STATE.records.filter(r => r.Class === logSel.cls)
+    : STATE.records.slice(0, 20);
+  if (!logSel.cls) list.appendChild(el('<div class="empty">Pick a class to see recent entries for it, or browse the latest across all classes below.</div>'));
+  if (classRecords.length === 0) list.appendChild(el('<div class="empty">No sessions logged yet.</div>'));
+  classRecords.forEach(r => {
     const p = pct(r);
     list.appendChild(el(`<div class="row-item">
-      <div class="top"><span>${r.StudentName}</span><span style="color:${pctColor(p)}">${r.Marks}/${r.MaxMarks} (${p}%)</span></div>
-      <div class="sub">${r.Subject} \u00b7 Ch. ${r.Chapter} \u00b7 ${r.TestType} \u00b7 ${r.TeacherName} \u00b7 ${r.Date}</div>
+      <div class="top"><span>${r.StudentName}</span><span style="color:${pctColor(p)}">${r.Marks}/${r.MaxMarks} (${pctText(p)})</span></div>
+      <div class="sub">${r.Subject} \u00b7 Ch. ${r.Chapter} \u00b7 ${r.TestType} \u00b7 tested by ${r.TeacherName} \u00b7 ${r.Date}${r.LoggedBy ? ' \u00b7 logged by ' + r.LoggedBy : ''}</div>
     </div>`));
   });
   recent.appendChild(list);
@@ -1026,8 +1064,8 @@ function renderStudentDash(c) {
   </div>`));
 
   if (recs.length) {
-    const avg = Math.round(recs.reduce((s,r)=>s+pct(r),0)/recs.length);
-    card.appendChild(el(`<div style="font-size:13px;margin:12px 0;">Average across ${recs.length} logged session${recs.length===1?'':'s'}: <strong>${avg}%</strong></div>`));
+    const avg = avgOfValid(recs.map(pct));
+    card.appendChild(el(`<div style="font-size:13px;margin:12px 0;">Average across ${recs.length} logged session${recs.length===1?'':'s'}: <strong>${pctText(avg)}</strong></div>`));
   }
 
   if (recs.length > 1) {
@@ -1051,7 +1089,7 @@ function renderStudentDash(c) {
   const hist = el('<div style="margin-top:18px;"><div style="font-size:13px;font-weight:700;margin-bottom:8px;">Session history</div></div>');
   recs.slice().reverse().forEach(r => {
     const p = pct(r);
-    hist.appendChild(el(`<div class="row-item"><div class="top"><span style="font-weight:400;font-size:13px;">${r.Date} \u00b7 ${r.Subject} (Ch. ${r.Chapter}) \u00b7 ${r.TestType} \u00b7 ${r.TeacherName}</span><span style="color:${pctColor(p)}">${r.Marks}/${r.MaxMarks} (${p}%)</span></div></div>`));
+    hist.appendChild(el(`<div class="row-item"><div class="top"><span style="font-weight:400;font-size:13px;">${r.Date} \u00b7 ${r.Subject} (Ch. ${r.Chapter}) \u00b7 ${r.TestType} \u00b7 ${r.TeacherName}</span><span style="color:${pctColor(p)}">${r.Marks}/${r.MaxMarks} (${pctText(p)})</span></div></div>`));
   });
   card.appendChild(hist);
   c.appendChild(card);
@@ -1059,21 +1097,28 @@ function renderStudentDash(c) {
 
 // ---------------- TEACHER DASHBOARD ----------------
 let teacherDashSel = '';
+function uniqueTeacherNames() { return Array.from(new Set(STATE.teachers.map(t => t.Name))).sort(); }
+
 function renderTeacherDash(c) {
-  const sel = fieldSelect('', [{v:'',t:'Select a teacher...'}].concat(STATE.teachers.map(t=>({v:t.ID,t:t.Name+' \u2014 Room '+t.Room+' ('+t.Subject+')'}))), teacherDashSel, v => { teacherDashSel = v; renderTab(); });
+  const names = uniqueTeacherNames();
+  const sel = fieldSelect('', [{v:'',t:'Select a teacher...'}].concat(names.map(n=>({v:n,t:n}))), teacherDashSel, v => { teacherDashSel = v; renderTab(); });
   sel.style.maxWidth = '340px';
   sel.style.marginBottom = '18px';
   c.appendChild(sel);
 
-  const teacher = STATE.teachers.find(t => t.ID === teacherDashSel);
-  if (!teacher) { c.appendChild(el('<div class="empty">Select a teacher to see the students on their duty.</div>')); return; }
+  if (!teacherDashSel) { c.appendChild(el('<div class="empty">Select a teacher to see their overall performance \u2014 this combines every room/subject/time slot they\u2019re on duty for into one score.</div>')); return; }
 
-  const recs = STATE.records.filter(r => r.TeacherID === teacher.ID).sort((a,b)=>b.Date.localeCompare(a.Date));
+  // this teacher may appear as multiple rows in Teachers (one per duty slot) — show all of them,
+  // but performance below is scored once, by name, not split per slot.
+  const duties = STATE.teachers.filter(t => t.Name === teacherDashSel);
+  const recs = STATE.records.filter(r => r.TeacherName === teacherDashSel).sort((a,b)=>b.Date.localeCompare(a.Date));
+
   const card = el('<div class="card"></div>');
-  card.appendChild(el(`<div style="font-size:16px;font-weight:700;">${teacher.Name}</div><div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">${teacher.Subject} \u00b7 Room ${teacher.Room} \u00b7 ${teacher.Timing}</div>`));
+  card.appendChild(el(`<div style="font-size:16px;font-weight:700;">${teacherDashSel}</div>
+    <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">${duties.map(d => d.Subject+' \u00b7 Room '+d.Room+' \u00b7 '+d.Timing).join(' &nbsp;|&nbsp; ')}</div>`));
 
   const uniqueStudents = new Set(recs.map(r=>r.StudentID)).size;
-  const avg = recs.length ? Math.round(recs.reduce((s,r)=>s+pct(r),0)/recs.length) : null;
+  const avg = avgOfValid(recs.map(pct));
   card.appendChild(el(`<div class="stat-grid">
     <div class="stat"><div class="label">Sessions logged</div><div class="value">${recs.length}</div></div>
     <div class="stat"><div class="label">Students seen</div><div class="value">${uniqueStudents}</div></div>
@@ -1085,11 +1130,11 @@ function renderTeacherDash(c) {
   const bySubject = {};
   recs.forEach(r => { (bySubject[r.Subject] = bySubject[r.Subject] || []).push(r); });
   Object.entries(bySubject).forEach(([subj, list]) => {
-    const a = Math.round(list.reduce((s,r)=>s+pct(r),0)/list.length);
-    const block = el(`<div style="margin-bottom:16px;"><div style="font-size:13px;font-weight:700;margin-bottom:6px;">${subj} \u2014 ${list.length} session${list.length===1?'':'s'}, avg ${a}%</div></div>`);
+    const a = avgOfValid(list.map(pct));
+    const block = el(`<div style="margin-bottom:16px;"><div style="font-size:13px;font-weight:700;margin-bottom:6px;">${subj} \u2014 ${list.length} session${list.length===1?'':'s'}, avg ${pctText(a)}</div></div>`);
     list.forEach(r => {
       const p = pct(r);
-      block.appendChild(el(`<div class="row-item"><div class="top" style="font-weight:400;font-size:12.5px;"><span>${r.StudentName} (${r.Class}) \u00b7 Ch. ${r.Chapter} \u00b7 ${r.TestType} \u00b7 ${r.Date}</span><span style="color:${pctColor(p)};font-weight:600;">${r.Marks}/${r.MaxMarks} (${p}%)</span></div></div>`));
+      block.appendChild(el(`<div class="row-item"><div class="top" style="font-weight:400;font-size:12.5px;"><span>${r.StudentName} (${r.Class}) \u00b7 Ch. ${r.Chapter} \u00b7 ${r.TestType} \u00b7 Room ${r.Room} \u00b7 ${r.Date}${r.LoggedBy ? ' \u00b7 logged by ' + r.LoggedBy : ''}</span><span style="color:${pctColor(p)};font-weight:600;">${r.Marks}/${r.MaxMarks} (${pctText(p)})</span></div></div>`));
     });
     card.appendChild(block);
   });
@@ -1116,24 +1161,21 @@ function renderWeekly(c) {
     label: 'Room ' + r,
     data: weeks.map(wk => {
       const recs = STATE.records.filter(rec => String(rec.Room) === String(r) && mondayOf(rec.Date) === wk);
-      return recs.length ? Math.round(recs.reduce((s,x)=>s+pct(x),0)/recs.length) : null;
+      return avgOfValid(recs.map(pct));
     }),
     borderColor: roomColors[r], backgroundColor: roomColors[r], tension: 0.25, spanGaps: true,
   }));
 
-  const teacherIds = Array.from(new Set(STATE.records.map(r => r.TeacherID)));
+  const teacherNames = Array.from(new Set(STATE.records.map(r => r.TeacherName)));
   const palette = ['#0d2149','#a41e22','#c9a227','#0f766e','#7c3aed','#db2777','#2563eb','#16a34a'];
-  const teacherDatasets = teacherIds.map((tid, i) => {
-    const t = STATE.teachers.find(x => x.ID === tid);
-    return {
-      label: t ? t.Name : 'Unknown',
-      data: weeks.map(wk => {
-        const recs = STATE.records.filter(rec => rec.TeacherID === tid && mondayOf(rec.Date) === wk);
-        return recs.length ? Math.round(recs.reduce((s,x)=>s+pct(x),0)/recs.length) : null;
-      }),
-      borderColor: palette[i % palette.length], backgroundColor: palette[i % palette.length], tension: 0.25, spanGaps: true,
-    };
-  });
+  const teacherDatasets = teacherNames.map((name, i) => ({
+    label: name,
+    data: weeks.map(wk => {
+      const recs = STATE.records.filter(rec => rec.TeacherName === name && mondayOf(rec.Date) === wk);
+      return avgOfValid(recs.map(pct));
+    }),
+    borderColor: palette[i % palette.length], backgroundColor: palette[i % palette.length], tension: 0.25, spanGaps: true,
+  }));
 
   setTimeout(() => {
     if (roomChart) roomChart.destroy();
@@ -1150,7 +1192,7 @@ function renderWeekly(c) {
 }
 
 // ---------------- REPORTS (admin only) ----------------
-let repSel = { period: 'today', customDate: todayStr(), room: '', cls: '', subject: '', teacherId: '' };
+let repSel = { period: 'today', customDate: todayStr(), room: '', cls: '', subject: '', teacherName: '' };
 let repRoomChart = null, repTeacherChart = null;
 
 function shiftDate(dateStr, days) {
@@ -1182,10 +1224,10 @@ function applyFilters(records, f) {
     (!f.room || String(r.Room) === String(f.room)) &&
     (!f.cls || r.Class === f.cls) &&
     (!f.subject || r.Subject === f.subject) &&
-    (!f.teacherId || r.TeacherID === f.teacherId)
+    (!f.teacherName || r.TeacherName === f.teacherName)
   );
 }
-function avgPct(records) { return records.length ? Math.round(records.reduce((s, r) => s + pct(r), 0) / records.length) : null; }
+function avgPct(records) { return avgOfValid(records.map(pct)); }
 function trendArrow(cur, prev) {
   if (cur === null || prev === null) return { txt: '\u2014', color: '#9ca3af' };
   const diff = cur - prev;
@@ -1222,7 +1264,7 @@ function renderReports(c) {
   filterGrid.appendChild(fieldSelect('Class', [{v:'',t:'All classes'}].concat(classList().map(cl=>({v:cl,t:cl}))), repSel.cls, v => { repSel.cls = v; renderTab(); }));
   const allSubjects = Array.from(new Set(STATE.subjects.map(s => s.Subject))).sort();
   filterGrid.appendChild(fieldSelect('Subject', [{v:'',t:'All subjects'}].concat(allSubjects.map(s=>({v:s,t:s}))), repSel.subject, v => { repSel.subject = v; renderTab(); }));
-  filterGrid.appendChild(fieldSelect('Teacher', [{v:'',t:'All teachers'}].concat(sortByName(STATE.teachers).map(t=>({v:t.ID,t:t.Name}))), repSel.teacherId, v => { repSel.teacherId = v; renderTab(); }));
+  filterGrid.appendChild(fieldSelect('Teacher', [{v:'',t:'All teachers'}].concat(uniqueTeacherNames().map(n=>({v:n,t:n}))), repSel.teacherName, v => { repSel.teacherName = v; renderTab(); }));
   c.appendChild(filterGrid);
 
   const range = periodRange(repSel.period, repSel.customDate);
@@ -1244,45 +1286,121 @@ function renderReports(c) {
   summaryCard.appendChild(el(`<div style="font-size:12.5px;color:${tr.color};font-weight:600;">${tr.txt} vs. the previous ${daysBetween(range.start,range.end)+1}-day period (${prevRange.start} \u2192 ${prevRange.end})</div>`));
   c.appendChild(summaryCard);
 
+  // detailed session log for this period — the actual entries, not just aggregate stats
+  const logCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+  logCard.appendChild(el('<div class="card-title">Session log for this period</div>'));
+  const logList = el('<div class="row-list"></div>');
+  const sortedCur = curRecords.slice().sort((a,b) => (b.Timestamp||b.Date).localeCompare(a.Timestamp||a.Date));
+  if (!sortedCur.length) {
+    logList.appendChild(el('<div class="empty">No entries logged in this period.</div>'));
+  } else {
+    sortedCur.forEach(r => {
+      const p = pct(r);
+      logList.appendChild(el(`<div class="row-item">
+        <div class="top"><span>${r.StudentName} \u2014 ${r.Class}, Room ${r.Room}</span><span style="color:${pctColor(p)};font-weight:600;">${r.Marks}/${r.MaxMarks} (${pctText(p)})</span></div>
+        <div class="sub">${r.Subject} \u00b7 Ch. ${r.Chapter} \u00b7 ${r.TestType} \u00b7 tested by ${r.TeacherName} \u00b7 ${r.Date}${r.LoggedBy ? ' \u00b7 <b>logged by ' + r.LoggedBy + '</b>' : ' \u00b7 logged by unknown (older entry)'}</div>
+      </div>`));
+    });
+  }
+  logCard.appendChild(logList);
+  c.appendChild(logCard);
+
+
   if (!curRecords.length) {
     c.appendChild(el('<div class="empty">No sessions logged in this period yet (with the current filters).</div>'));
   } else {
-    // room comparison
-    const roomCard = el('<div class="card" style="margin-bottom:20px;"></div>');
-    roomCard.appendChild(el('<div class="card-title">Room comparison</div>'));
+    // pre-compute room, teacher, and subject breakdowns so Insights can summarize them up top
     const roomRows = [1,2,3,4].map(r => {
       const cur = curRecords.filter(x => String(x.Room) === String(r));
       const prev = prevRecords.filter(x => String(x.Room) === String(r));
       return { room: r, curAvg: avgPct(cur), prevAvg: avgPct(prev), n: cur.length };
-    }).filter(x => x.n > 0).sort((a,b) => (b.curAvg||0) - (a.curAvg||0));
+    }).filter(x => x.n > 0 && x.curAvg !== null).sort((a,b) => b.curAvg - a.curAvg);
+
+    const teacherNamesInPeriod = Array.from(new Set(curRecords.map(r => r.TeacherName)));
+    const teacherRows = teacherNamesInPeriod.map(name => {
+      const cur = curRecords.filter(x => x.TeacherName === name);
+      const prev = prevRecords.filter(x => x.TeacherName === name);
+      return { name, curAvg: avgPct(cur), prevAvg: avgPct(prev), n: cur.length };
+    }).filter(x => x.curAvg !== null).sort((a,b) => b.curAvg - a.curAvg);
+
+    const subjSet = Array.from(new Set(curRecords.map(r => r.Subject)));
+    const subjectRows = subjSet.map(subj => {
+      const cur = curRecords.filter(x => x.Subject === subj);
+      return { subject: subj, curAvg: avgPct(cur), n: cur.length };
+    }).filter(x => x.curAvg !== null).sort((a,b) => a.curAvg - b.curAvg);
+
+    const byStudentForInsights = {};
+    curRecords.forEach(r => { (byStudentForInsights[r.StudentID] = byStudentForInsights[r.StudentID] || []).push(r); });
+    const studentAvgRows = Object.entries(byStudentForInsights).map(([sid, recs]) => ({
+      name: recs[0].StudentName, avg: avgPct(recs),
+    })).filter(x => x.avg !== null);
+    const weakCount = studentAvgRows.filter(x => x.avg < 40).length;
+
+    // ---------------- INSIGHTS (the "so what do I do" panel) ----------------
+    const insightCard = el('<div class="card" style="margin-bottom:20px;border-left:4px solid var(--gold);"></div>');
+    insightCard.appendChild(el('<div class="card-title">What this period is telling you</div>'));
+    const bullets = [];
+    if (roomRows.length >= 2) {
+      const best = roomRows[0], worst = roomRows[roomRows.length - 1];
+      bullets.push(`<b>Room ${best.room}</b> is your strongest room right now at ${pctText(best.curAvg)} average \u2014 worth asking that duty teacher what's working.`);
+      bullets.push(`<b>Room ${worst.room}</b> is your weakest at ${pctText(worst.curAvg)} \u2014 the ${worst.n} session${worst.n===1?'':'s'} logged there this period is the first place to look.`);
+    } else if (roomRows.length === 1) {
+      bullets.push(`Only Room ${roomRows[0].room} has data this period (${pctText(roomRows[0].curAvg)} average) \u2014 log sessions in other rooms to get a real comparison.`);
+    }
+    const improving = roomRows.filter(r => r.prevAvg !== null && r.curAvg - r.prevAvg >= 5);
+    const declining = roomRows.filter(r => r.prevAvg !== null && r.curAvg - r.prevAvg <= -5);
+    if (improving.length) bullets.push(`<b>Improving fastest:</b> Room ${improving.map(r=>r.room).join(', ')} \u2014 up 5%+ vs. the period before. Whatever changed there is worth repeating elsewhere.`);
+    if (declining.length) bullets.push(`<b>Slipping:</b> Room ${declining.map(r=>r.room).join(', ')} \u2014 down 5%+ vs. the period before. Worth a check-in before it becomes a pattern.`);
+    if (teacherRows.length >= 2) {
+      bullets.push(`<b>${teacherRows[0].name}</b>'s students are averaging ${pctText(teacherRows[0].curAvg)}, the best of any teacher this period; <b>${teacherRows[teacherRows.length-1].name}</b>'s are at ${pctText(teacherRows[teacherRows.length-1].curAvg)}, the lowest \u2014 though this can reflect which students they're assigned, not just teaching quality.`);
+    }
+    if (subjectRows.length) {
+      bullets.push(`<b>${subjectRows[0].subject}</b> is the weakest subject this period at ${pctText(subjectRows[0].curAvg)} average across ${subjectRows[0].n} session${subjectRows[0].n===1?'':'s'} \u2014 a candidate for extra chapter-focused sessions.`);
+    }
+    if (weakCount > 0) {
+      bullets.push(`<b>${weakCount} student${weakCount===1?'':'s'}</b> averaged under 40% this period \u2014 see the list below for names.`);
+    } else {
+      bullets.push(`No student averaged under 40% this period \u2014 the weak-student list below is clear.`);
+    }
+    const ul = el('<div></div>');
+    bullets.forEach(b => ul.appendChild(el(`<div class="row-item" style="border:none;padding:6px 0;font-size:13px;">\u2022 ${b}</div>`)));
+    insightCard.appendChild(ul);
+    c.appendChild(insightCard);
+
+    // room comparison
+    const roomCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+    roomCard.appendChild(el('<div class="card-title">Room comparison</div>'));
     const roomTable = el('<div></div>');
     roomRows.forEach((rr, i) => {
       const t = trendArrow(rr.curAvg, rr.prevAvg);
-      roomTable.appendChild(el(`<div class="row-item"><div class="top"><span>#${i+1} \u2014 Room ${rr.room} (${rr.n} sessions)</span><span>${rr.curAvg}% <span style="color:${t.color};font-weight:600;margin-left:6px;">${t.txt}</span></span></div></div>`));
+      roomTable.appendChild(el(`<div class="row-item"><div class="top"><span>#${i+1} \u2014 Room ${rr.room} (${rr.n} sessions)</span><span>${pctText(rr.curAvg)} <span style="color:${t.color};font-weight:600;margin-left:6px;">${t.txt}</span></span></div></div>`));
     });
+    if (!roomRows.length) roomTable.appendChild(el('<div class="empty">No room data with usable marks this period.</div>'));
     roomCard.appendChild(roomTable);
-    if (roomRows.length) {
-      roomCard.appendChild(el(`<div class="empty" style="margin-top:8px;">${roomRows[0].room !== undefined ? 'Room ' + roomRows[0].room + ' is performing best this period' + (roomRows.length>1 ? '; Room ' + roomRows[roomRows.length-1].room + ' needs the most attention.' : '.') : ''}</div>`));
-    }
     c.appendChild(roomCard);
 
     // teacher comparison
     const teacherCard = el('<div class="card" style="margin-bottom:20px;"></div>');
     teacherCard.appendChild(el('<div class="card-title">Teacher comparison</div>'));
-    const teacherIds = Array.from(new Set(curRecords.map(r => r.TeacherID)));
-    const teacherRows = teacherIds.map(tid => {
-      const t = STATE.teachers.find(x => x.ID === tid);
-      const cur = curRecords.filter(x => x.TeacherID === tid);
-      const prev = prevRecords.filter(x => x.TeacherID === tid);
-      return { name: t ? t.Name : 'Unknown', curAvg: avgPct(cur), prevAvg: avgPct(prev), n: cur.length };
-    }).sort((a,b) => (b.curAvg||0) - (a.curAvg||0));
     const teacherTable = el('<div></div>');
     teacherRows.forEach((tr2, i) => {
       const t = trendArrow(tr2.curAvg, tr2.prevAvg);
-      teacherTable.appendChild(el(`<div class="row-item"><div class="top"><span>#${i+1} \u2014 ${tr2.name} (${tr2.n} sessions)</span><span>${tr2.curAvg}% <span style="color:${t.color};font-weight:600;margin-left:6px;">${t.txt}</span></span></div></div>`));
+      teacherTable.appendChild(el(`<div class="row-item"><div class="top"><span>#${i+1} \u2014 ${tr2.name} (${tr2.n} sessions)</span><span>${pctText(tr2.curAvg)} <span style="color:${t.color};font-weight:600;margin-left:6px;">${t.txt}</span></span></div></div>`));
     });
+    if (!teacherRows.length) teacherTable.appendChild(el('<div class="empty">No teacher data with usable marks this period.</div>'));
     teacherCard.appendChild(teacherTable);
     c.appendChild(teacherCard);
+
+    // subject weakness breakdown
+    const subjectCard = el('<div class="card" style="margin-bottom:20px;"></div>');
+    subjectCard.appendChild(el('<div class="card-title">Subject breakdown \u2014 weakest first</div>'));
+    const subjectTable = el('<div></div>');
+    subjectRows.forEach(sr => {
+      subjectTable.appendChild(el(`<div class="row-item"><div class="top"><span>${sr.subject}</span><span style="color:${pctColor(sr.curAvg)};font-weight:600;">${pctText(sr.curAvg)} (${sr.n} session${sr.n===1?'':'s'})</span></div></div>`));
+    });
+    if (!subjectRows.length) subjectTable.appendChild(el('<div class="empty">No subject data with usable marks this period.</div>'));
+    subjectCard.appendChild(subjectTable);
+    c.appendChild(subjectCard);
 
     // weak students this period
     const weakCard = el('<div class="card" style="margin-bottom:20px;"></div>');
@@ -1296,7 +1414,7 @@ function renderReports(c) {
       weakCard.appendChild(el('<div class="empty">No students below 40% average this period \u2014 nice.</div>'));
     } else {
       studentRows.forEach(sr => {
-        weakCard.appendChild(el(`<div class="row-item"><div class="top"><span>${sr.name} \u2014 ${sr.cls}, Room ${sr.room}</span><span style="color:#991b1b;font-weight:600;">${sr.avg}% (${sr.n} session${sr.n===1?'':'s'})</span></div></div>`));
+        weakCard.appendChild(el(`<div class="row-item"><div class="top"><span>${sr.name} \u2014 ${sr.cls}, Room ${sr.room}</span><span style="color:#991b1b;font-weight:600;">${pctText(sr.avg)} (${sr.n} session${sr.n===1?'':'s'})</span></div></div>`));
       });
     }
     c.appendChild(weakCard);
