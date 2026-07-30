@@ -349,11 +349,11 @@ function el(html) {
 }
 function subjectsForClass(cls) {
   if (!cls) return [];
-  const fromSheet = STATE.subjects.filter(s => s.Class === cls).map(s => s.Subject);
+  const fromSheet = STATE.subjects.filter(s => String(s.Class||"") === String(cls||"")).map(s => s.Subject);
   return fromSheet.length ? fromSheet : ALL_SUBJECTS;
 }
 function chaptersFor(cls, subject) {
-  return STATE.chapters.filter(c => c.Class === cls && c.Subject === subject)
+  return STATE.chapters.filter(c => String(c.Class||"") === String(cls||"") && c.Subject === subject)
     .sort((a, b) => Number(a.ChapterNo) - Number(b.ChapterNo));
 }
 function pct(rec) {
@@ -597,7 +597,7 @@ function renderAttendance(c) {
   c.appendChild(hostelTabs);
 
   let students = STATE.students.filter(s => hostelTypeFor(s.Gender) === attSel.hostel);
-  if (attSel.cls) students = students.filter(s => s.Class === attSel.cls);
+  if (attSel.cls) students = students.filter(s => String(s.Class||"") === String(attSel.cls||""));
   students = sortByName(students);
 
   if (!students.length) {
@@ -670,7 +670,8 @@ function renderAttendance(c) {
 let logSel = { cls: '', studentId: '', subject: '', chapter: '', teacherId: '', testType: 'Oral', marks: '', maxMarks: '10' };
 
 function classList() {
-  return Array.from(new Set(STATE.students.map(s => s.Class))).sort((a, b) => {
+  const raw = STATE.students.map(s => String(s.Class || '').trim()).filter(Boolean);
+  return Array.from(new Set(raw)).sort((a, b) => {
     const na = parseInt(a.replace(/[^0-9]/g, '')), nb = parseInt(b.replace(/[^0-9]/g, ''));
     if (!isNaN(na) && !isNaN(nb)) return na - nb;
     return a.localeCompare(b);
@@ -690,7 +691,7 @@ function renderLogEntry(c) {
   ));
 
   const classStudents = logSel.cls
-    ? STATE.students.filter(s => s.Class === logSel.cls).sort((a,b) => a.Name.localeCompare(b.Name))
+    ? STATE.students.filter(s => String(s.Class||"") === String(logSel.cls||"")).sort((a,b) => a.Name.localeCompare(b.Name))
     : [];
   form.appendChild(fieldSelect('Student',
     [{v:'',t: logSel.cls ? 'Select a student...' : 'Pick a class first'}].concat(classStudents.map(s => ({v:s.ID, t: s.Name+' \u2014 Room '+s.Room+' ('+s.Tier+')'}))),
@@ -777,7 +778,7 @@ function renderLogEntry(c) {
   recent.querySelector('.card-title').textContent = logSel.cls ? ('Recent entries \u2014 ' + logSel.cls) : 'Recent entries';
   const list = el('<div class="row-list"></div>');
   const classRecords = logSel.cls
-    ? STATE.records.filter(r => r.Class === logSel.cls)
+    ? STATE.records.filter(r => String(r.Class||"") === String(logSel.cls||""))
     : STATE.records.slice(0, 20);
   if (!logSel.cls) list.appendChild(el('<div class="empty">Pick a class to see recent entries for it, or browse the latest across all classes below.</div>'));
   if (classRecords.length === 0) list.appendChild(el('<div class="empty">No sessions logged yet.</div>'));
@@ -896,7 +897,7 @@ function renderSubjects(c) {
 
   const listCard = el('<div class="card"><div class="card-title">Current subjects by class</div></div>');
   classList.forEach(cl => {
-    const subs = STATE.subjects.filter(s => s.Class === cl).map(s => s.Subject);
+    const subs = STATE.subjects.filter(s => String(s.Class||"") === String(cl||"")).map(s => s.Subject);
     listCard.appendChild(el(`<div class="row-item"><div class="top" style="font-weight:600">${cl}</div><div class="sub">${subs.length ? subs.join(', ') : 'No subjects added yet'}</div></div>`));
   });
 
@@ -1222,7 +1223,7 @@ function inRange(dateStr, range) { return dateStr >= range.start && dateStr <= r
 function applyFilters(records, f) {
   return records.filter(r =>
     (!f.room || String(r.Room) === String(f.room)) &&
-    (!f.cls || r.Class === f.cls) &&
+    (!f.cls || String(r.Class||"") === String(f.cls||"")) &&
     (!f.subject || r.Subject === f.subject) &&
     (!f.teacherName || r.TeacherName === f.teacherName)
   );
@@ -1421,7 +1422,7 @@ function renderReports(c) {
   }
 
   // attendance summary for period
-  const attRecs = STATE.attendance.filter(a => inRange(a.Date, range) && (!repSel.cls || a.Class === repSel.cls));
+  const attRecs = STATE.attendance.filter(a => inRange(a.Date, range) && (!repSel.cls || String(a.Class||"") === String(repSel.cls||"")));
   const attCard = el('<div class="card"></div>');
   attCard.appendChild(el('<div class="card-title">Attendance summary</div>'));
   if (!attRecs.length) {
