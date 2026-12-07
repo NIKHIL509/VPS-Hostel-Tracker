@@ -314,7 +314,12 @@ function saveSettings() {
 // onto the Records sheet to track syllabus revision lifecycle (see note in
 // renderSyllabusStatus). Always filter through this before any marks-based
 // average, chart, or teacher/student performance calculation.
-function REAL(r) { return r.TestType !== 'ChapterStatus' && r.StudentID !== '_status_'; }
+function REAL(r) {
+  return r.TestType !== 'ChapterStatus' && r.StudentID !== '_status_' &&
+    r.TestType !== 'RoomDuty' && r.StudentID !== '_roster_' &&
+    r.TestType !== 'RoomDutySlot' && r.StudentID !== '_slotcfg_' &&
+    r.TestType !== 'RoomLabel' && r.StudentID !== '_roomlabel_';
+}
 
 // ---------------- API helpers ----------------
 async function apiGet(action, params) {
@@ -528,6 +533,93 @@ async function setChapterStatus(cls, subject, chapterNo, statusIdx, assignedTeac
   return res;
 }
 
+// ---------------- Weekly hostel study timing + room duty roster ----------------
+// Same piggyback approach as Chapter Status above: no backend access to add a
+// dedicated sheet/columns, so timing, room labels and day/slot/room teacher
+// assignments are each saved as a tagged row in the existing Records sheet via
+// addRecord, with the latest Timestamp per key winning. REAL() filters all of
+// these out of attendance/marks analytics.
+const ROSTER_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const ROSTER_DAY_LABELS = { Mon: 'Monday', Tue: 'Tuesday', Wed: 'Wednesday', Thu: 'Thursday', Fri: 'Friday', Sat: 'Saturday' };
+const DEFAULT_ROSTER_SLOTS = [
+  { id: 'morning', label: 'Morning Study', start: '5:45 AM', end: '7:00 AM', sameEveryDay: true },
+  { id: 'study2', label: 'Study 2', start: '4:45 PM', end: '6:00 PM', sameEveryDay: true },
+  { id: 'study3', label: 'Study 3', start: '6:30 PM', end: '7:45 PM', sameEveryDay: true },
+];
+const DEFAULT_ROSTER_ROOMS = [
+  { room: 1, cls: 'Class 7' },
+  { room: 2, cls: 'Class 9' },
+  { room: 3, cls: 'Class 10' },
+  { room: 4, cls: 'Class 8' },
+];
+
+function getRosterSlots() {
+  const map = {};
+  STATE.records.filter(r => r.TestType === 'RoomDutySlot').forEach(r => {
+    const existing = map[r.Subject];
+    if (!existing || String(r.Timestamp || '') > String(existing.Timestamp || '')) map[r.Subject] = r;
+  });
+  return DEFAULT_ROSTER_SLOTS.map(d => {
+    const r = map[d.id];
+    if (!r) return { ...d };
+    return { id: d.id, label: r.StudentName || d.label, start: r.Class || d.start, end: r.Chapter || d.end, sameEveryDay: Number(r.Marks) === 1 };
+  });
+}
+async function saveRosterSlot(slot) {
+  const res = await apiPost('addRecord', {
+    date: todayStr(), room: '', studentId: '_slotcfg_', studentName: slot.label,
+    studentClass: slot.start, chapter: slot.end, teacherId: '', teacherName: '',
+    subject: slot.id, testType: 'RoomDutySlot', marks: slot.sameEveryDay ? 1 : 0, maxMarks: 1,
+    loggedBy: STATE.user.username,
+  });
+  if (res.ok) STATE.records.unshift(res.record);
+  return res;
+}
+
+function getRoomLabels() {
+  const map = {};
+  STATE.records.filter(r => r.TestType === 'RoomLabel').forEach(r => {
+    const key = String(r.Room);
+    const existing = map[key];
+    if (!existing || String(r.Timestamp || '') > String(existing.Timestamp || '')) map[key] = r;
+  });
+  return DEFAULT_ROSTER_ROOMS.map(d => {
+    const r = map[String(d.room)];
+    return { room: d.room, cls: r ? (r.Class || d.cls) : d.cls };
+  });
+}
+async function saveRoomLabel(room, cls) {
+  const res = await apiPost('addRecord', {
+    date: todayStr(), room: room, studentId: '_roomlabel_', studentName: 'Room label',
+    studentClass: cls, chapter: '', teacherId: '', teacherName: '',
+    subject: '', testType: 'RoomLabel', marks: 0, maxMarks: 0,
+    loggedBy: STATE.user.username,
+  });
+  if (res.ok) STATE.records.unshift(res.record);
+  return res;
+}
+
+function rosterKey(day, slotId, room) { return day + '||' + slotId + '||' + String(room); }
+function getRosterMap() {
+  const map = {};
+  STATE.records.filter(r => r.TestType === 'RoomDuty').forEach(r => {
+    const key = rosterKey(r.Chapter, r.Subject, r.Room);
+    const existing = map[key];
+    if (!existing || String(r.Timestamp || '') > String(existing.Timestamp || '')) map[key] = r;
+  });
+  return map;
+}
+async function saveRosterAssignment(day, slotId, room, cls, teacherName) {
+  const res = await apiPost('addRecord', {
+    date: todayStr(), room: room, studentId: '_roster_', studentName: 'Room duty roster',
+    studentClass: cls || '', chapter: day, teacherId: '', teacherName: teacherName || '',
+    subject: slotId, testType: 'RoomDuty', marks: 0, maxMarks: 0,
+    loggedBy: STATE.user.username,
+  });
+  if (res.ok) STATE.records.unshift(res.record);
+  return res;
+}
+
 // ---------------- Tabs ----------------
 const TABS = [
   { id: 'overview', label: 'Overview', icon: '\u{1F4CA}' },
@@ -538,6 +630,7 @@ const TABS = [
 const SUBTABS = {
   duty: [
     { id: 'schedule', label: 'Duty schedule' },
+    { id: 'roster', label: 'Weekly roster' },
     { id: 'attendance', label: 'Mark attendance' },
     { id: 'log', label: 'Log test entry' },
     { id: 'teachers', label: 'Teachers' },
@@ -596,6 +689,7 @@ function renderTab() {
       const wrap = el('<div style="margin-top:16px;"></div>'); c.appendChild(wrap);
       const s = STATE.subTab.duty;
       if (s === 'schedule') return renderDuty(wrap);
+      if (s === 'roster') return renderDutyRoster(wrap);
       if (s === 'attendance') return renderAttendance(wrap);
       if (s === 'log') return renderLogEntry(wrap);
       if (s === 'teachers') return renderTeachers(wrap);
@@ -879,6 +973,121 @@ function renderDuty(c) {
     addCard.appendChild(addBtn);
   }
   c.appendChild(addCard);
+}
+
+// ---------------- WEEKLY DUTY ROSTER (hostel timing + room-wise duty) ----------------
+function renderDutyRoster(c) {
+  c.appendChild(el('<div class="empty" style="margin-bottom:14px;">Hostel study timings and who supervises each room. Edit any field and tap Save — every supervisor sees the update within seconds.</div>'));
+
+  const slots = getRosterSlots();
+  const rooms = getRoomLabels();
+  const rosterMap = getRosterMap();
+  const teacherNames = Array.from(new Set(STATE.teachers.map(t => t.Name))).sort();
+
+  // ---- Room labels ----
+  const roomCard = el('<div class="card" style="margin-bottom:16px;"><div class="card-title">Rooms</div></div>');
+  const roomGrid = el('<div class="grid2"></div>');
+  rooms.forEach(rm => {
+    const wrap = el('<div></div>');
+    wrap.appendChild(field('Room ' + rm.room, `<input type="text" id="roomLbl${rm.room}" value="${rm.cls}">`));
+    const saveBtn = el('<button class="btn btn-secondary btn-small">Save</button>');
+    setTimeout(() => {
+      const inp = document.getElementById('roomLbl' + rm.room);
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true; saveBtn.textContent = 'Saving...';
+        const res = await saveRoomLabel(rm.room, inp.value.trim());
+        saveBtn.disabled = false; saveBtn.textContent = 'Save';
+        if (res.ok) { toast('Room updated'); renderTab(); }
+        else toast('Could not save — ' + (res.error || 'try again'));
+      };
+    }, 0);
+    wrap.appendChild(saveBtn);
+    roomGrid.appendChild(wrap);
+  });
+  roomCard.appendChild(roomGrid);
+  c.appendChild(roomCard);
+
+  // ---- One card per study slot ----
+  slots.forEach(slot => {
+    const card = el('<div class="card" style="margin-bottom:16px;"></div>');
+    const head = el('<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px;margin-bottom:10px;"></div>');
+    const titleWrap = el('<div></div>');
+    titleWrap.appendChild(el(`<div class="card-title" style="margin-bottom:2px;">${slot.label}</div>`));
+    titleWrap.appendChild(el(`<div class="empty" style="margin:0;padding:0;">${slot.start} – ${slot.end}</div>`));
+    head.appendChild(titleWrap);
+
+    const toggleWrap = el('<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);white-space:nowrap;cursor:pointer;"></label>');
+    const toggleInput = document.createElement('input');
+    toggleInput.type = 'checkbox';
+    toggleInput.checked = slot.sameEveryDay;
+    toggleWrap.appendChild(toggleInput);
+    toggleWrap.appendChild(document.createTextNode('Same every day'));
+    toggleInput.onchange = async () => {
+      const res = await saveRosterSlot({ ...slot, sameEveryDay: toggleInput.checked });
+      if (res.ok) { toast('Updated'); renderTab(); }
+      else toast('Could not save — ' + (res.error || 'try again'));
+    };
+    head.appendChild(toggleWrap);
+    card.appendChild(head);
+
+    // Editable slot name/time
+    const editRow = el('<div class="grid3" style="margin-bottom:14px;"></div>');
+    editRow.appendChild(field('Slot name', `<input type="text" id="slotLabel_${slot.id}" value="${slot.label}">`));
+    editRow.appendChild(field('Start time', `<input type="text" id="slotStart_${slot.id}" value="${slot.start}">`));
+    editRow.appendChild(field('End time', `<input type="text" id="slotEnd_${slot.id}" value="${slot.end}">`));
+    card.appendChild(editRow);
+    const slotSaveBtn = el('<button class="btn btn-secondary btn-small" style="margin-bottom:14px;">Save timing</button>');
+    setTimeout(() => {
+      slotSaveBtn.onclick = async () => {
+        const label = document.getElementById('slotLabel_' + slot.id).value.trim();
+        const start = document.getElementById('slotStart_' + slot.id).value.trim();
+        const end = document.getElementById('slotEnd_' + slot.id).value.trim();
+        slotSaveBtn.disabled = true; slotSaveBtn.textContent = 'Saving...';
+        const res = await saveRosterSlot({ ...slot, label, start, end });
+        slotSaveBtn.disabled = false; slotSaveBtn.textContent = 'Save timing';
+        if (res.ok) { toast('Timing updated'); renderTab(); }
+        else toast('Could not save — ' + (res.error || 'try again'));
+      };
+    }, 0);
+    card.appendChild(slotSaveBtn);
+
+    const daysToShow = slot.sameEveryDay ? ['ALL'] : ROSTER_DAYS;
+    daysToShow.forEach(day => {
+      if (!slot.sameEveryDay) {
+        card.appendChild(el(`<div style="font-weight:700;font-size:12.5px;color:var(--navy);margin:10px 0 6px;">${ROSTER_DAY_LABELS[day]}</div>`));
+      }
+      const rowWrap = el('<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;"></div>');
+      rooms.forEach(rm => {
+        const key = rosterKey(day, slot.id, rm.room);
+        const existing = rosterMap[key];
+        const cellWrap = el('<div style="min-width:150px;flex:1;"></div>');
+        cellWrap.appendChild(el(`<div style="font-size:11.5px;color:var(--muted);margin-bottom:3px;">Room ${rm.room} · ${rm.cls}</div>`));
+        const inputId = `roster_${day}_${slot.id}_${rm.room}`;
+        const listId = inputId + '_list';
+        cellWrap.appendChild(el(`<input list="${listId}" id="${inputId}" type="text" value="${existing ? existing.TeacherName : ''}" placeholder="Assign teacher" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;box-sizing:border-box;">`));
+        const dl = document.createElement('datalist');
+        dl.id = listId;
+        teacherNames.forEach(n => { const o = document.createElement('option'); o.value = n; dl.appendChild(o); });
+        cellWrap.appendChild(dl);
+        const saveCellBtn = el('<button class="btn btn-secondary btn-small" style="margin-top:6px;width:100%;">Save</button>');
+        setTimeout(() => {
+          saveCellBtn.onclick = async () => {
+            const val = document.getElementById(inputId).value.trim();
+            saveCellBtn.disabled = true; saveCellBtn.textContent = 'Saving...';
+            const res = await saveRosterAssignment(day, slot.id, rm.room, rm.cls, val);
+            saveCellBtn.disabled = false; saveCellBtn.textContent = 'Save';
+            if (res.ok) { toast('Duty updated'); renderTab(); }
+            else toast('Could not save — ' + (res.error || 'try again'));
+          };
+        }, 0);
+        cellWrap.appendChild(saveCellBtn);
+        rowWrap.appendChild(cellWrap);
+      });
+      card.appendChild(rowWrap);
+    });
+
+    c.appendChild(card);
+  });
 }
 
 // ---------------- ATTENDANCE ----------------
@@ -1190,19 +1399,40 @@ function renderSyllabusCoverage(c) {
 
   const statusMap = getChapterStatusMap();
   const byClassSubject = {};
+  const classesSeen = new Set();
   STATE.chapters.forEach(ch => {
-    const key = ch.Class + '||' + ch.Subject;
+    const cls = String(ch.Class || '').trim();
+    if (!cls) return;
+    classesSeen.add(cls);
+    const key = cls + '||' + ch.Subject;
     (byClassSubject[key] = byClassSubject[key] || []).push(ch);
   });
-  const keys = Object.keys(byClassSubject).sort();
+  const keys = Object.keys(byClassSubject);
   if (!keys.length) {
     c.appendChild(el('<div class="empty">No chapters uploaded yet — go to Upload lesson plan to add your syllabus.</div>'));
     return;
   }
-  const grid = el('<div class="grid3"></div>');
-  keys.forEach(key => {
-    const [cls, subj] = key.split('||');
-    const chs = byClassSubject[key];
+  const allClasses = Array.from(classesSeen).sort((a, b) => {
+    const na = parseInt(a.replace(/[^0-9]/g, '')), nb = parseInt(b.replace(/[^0-9]/g, ''));
+    if (!isNaN(na) && !isNaN(nb)) return na - nb;
+    return a.localeCompare(b);
+  });
+
+  // Class filter chips
+  const chipRow = el('<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;"></div>');
+  const makeChip = (label, val) => {
+    const active = syllCoverageClassFilter === val;
+    const chip = el(`<button class="btn ${active ? 'btn-primary' : 'btn-secondary'} btn-small">${label}</button>`);
+    chip.onclick = () => { syllCoverageClassFilter = val; renderTab(); };
+    return chip;
+  };
+  chipRow.appendChild(makeChip('All classes', ''));
+  allClasses.forEach(cls => chipRow.appendChild(makeChip(cls, cls)));
+  c.appendChild(chipRow);
+
+  const classesToShow = syllCoverageClassFilter ? [syllCoverageClassFilter] : allClasses;
+
+  const buildCard = (cls, subj, chs) => {
     let ready = 0;
     chs.forEach(ch => {
       const st = statusMap[chapterStatusKey(ch.Class, ch.Subject, ch.ChapterNo)];
@@ -1215,10 +1445,29 @@ function renderSyllabusCoverage(c) {
     const openBtn = el('<button class="btn btn-secondary btn-small" style="margin-top:12px;width:100%;">Manage status</button>');
     openBtn.onclick = () => { STATE.subTab.syllabus = 'status'; syllStatusSel = { cls, subject: subj }; renderTab(); };
     card.appendChild(openBtn);
-    grid.appendChild(card);
+    return card;
+  };
+
+  let anyShown = false;
+  classesToShow.forEach(cls => {
+    const subjKeys = keys.filter(k => k.split('||')[0] === cls);
+    if (!subjKeys.length) return;
+    anyShown = true;
+    if (!syllCoverageClassFilter) {
+      c.appendChild(el(`<div style="font-weight:800;font-size:14.5px;color:var(--navy);margin:18px 0 10px;">${/^class\b/i.test(cls) ? cls : 'Class ' + cls}</div>`));
+    }
+    const grid = el('<div class="grid3"></div>');
+    subjKeys.sort((a, b) => a.split('||')[1].localeCompare(b.split('||')[1])).forEach(key => {
+      const [kcls, subj] = key.split('||');
+      grid.appendChild(buildCard(kcls, subj, byClassSubject[key]));
+    });
+    c.appendChild(grid);
   });
-  c.appendChild(grid);
+  if (!anyShown) {
+    c.appendChild(el('<div class="empty">No chapters for this class yet.</div>'));
+  }
 }
+let syllCoverageClassFilter = '';
 
 // ---------------- SYLLABUS: CHAPTER STATUS (new) ----------------
 let syllStatusSel = { cls: '', subject: '' };
