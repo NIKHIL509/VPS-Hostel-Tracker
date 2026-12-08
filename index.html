@@ -138,6 +138,18 @@
   .grid3 { display: grid; grid-template-columns: repeat(3,1fr); gap: 16px; }
   @media (max-width: 900px) { .grid3 { grid-template-columns: 1fr 1fr; } }
   @media (max-width: 560px) { .grid3 { grid-template-columns: 1fr; } }
+  .routine-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 -4px; }
+  .routine-table { width: 100%; min-width: 560px; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+  .routine-table th { background: var(--navy); color: #fff; font-weight: 700; padding: 10px 10px; text-align: left; font-size: 12px; white-space: nowrap; }
+  .routine-table th:first-child { border-top-left-radius: 10px; }
+  .routine-table th:last-child { border-top-right-radius: 10px; }
+  .routine-table th .cls { display: block; font-weight: 500; opacity: .75; font-size: 11px; margin-top: 2px; }
+  .routine-table td { padding: 11px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .routine-table tr:nth-child(even) td { background: rgba(15, 33, 71, 0.03); }
+  .routine-table td.slot { font-weight: 700; color: var(--navy); white-space: nowrap; }
+  .routine-table td.slot .time { display: block; font-weight: 500; color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  .routine-table td.now { box-shadow: inset 3px 0 0 var(--gold, #c9a227); }
+  .routine-table .unassigned { color: var(--red-text, #991b1b); font-style: italic; }
 
   .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow-sm); transition: box-shadow .2s; }
   .card:hover { box-shadow: var(--shadow-md); }
@@ -409,6 +421,7 @@ async function loadAll() {
     STATE.records = res.records;
     STATE.duty = res.duty || [];
     STATE.attendance = res.attendance || [];
+    normalizeStateClasses();
   }
 }
 async function pollRecords() {
@@ -417,6 +430,7 @@ async function pollRecords() {
     if (res.ok) {
       const before = STATE.records.length;
       STATE.records = res.records;
+      normalizeStateClasses();
       if (STATE.records.length !== before) renderTab();
     }
   } catch (e) {}
@@ -493,13 +507,39 @@ function daysUntil(dateStr) {
   if (isNaN(d.getTime())) return null;
   return Math.ceil((d - new Date(todayStr() + 'T00:00:00')) / 86400000);
 }
+// The lesson plan and other sheets mix "1", "01", "class 1" and "Class 1" for the
+// same class. Normalize everything to "Class N" (and LKG/UKG upper-case) once,
+// right after data loads, so every filter/grouping in the app sees one class.
+function normalizeClass(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return s;
+  if (/^(lkg|ukg|nursery)$/i.test(s)) return s.toUpperCase();
+  const m = s.match(/^(?:class|std|grade)?\s*[-.]?\s*0*([0-9]{1,2})$/i);
+  if (m) return 'Class ' + parseInt(m[1], 10);
+  return s;
+}
+function classSortCompare(a, b) {
+  const rank = s => /^nursery$/i.test(s) ? -3 : /^lkg$/i.test(s) ? -2 : /^ukg$/i.test(s) ? -1 : null;
+  const ra = rank(a), rb = rank(b);
+  if (ra !== null || rb !== null) return (ra === null ? 0 : ra) - (rb === null ? 0 : rb) || a.localeCompare(b);
+  const na = parseInt(a.replace(/[^0-9]/g, '')), nb = parseInt(b.replace(/[^0-9]/g, ''));
+  if (!isNaN(na) && !isNaN(nb)) return na - nb;
+  return a.localeCompare(b);
+}
+function normalizeStateClasses() {
+  [STATE.students, STATE.subjects, STATE.chapters, STATE.records, STATE.attendance].forEach(list => {
+    (list || []).forEach(row => {
+      if (row && row.Class !== undefined && row.Class !== '') {
+        // Pseudo-rows reuse the Class column for other text (slot start time, room label) — leave those alone.
+        if (row.TestType === 'RoomDutySlot') return;
+        row.Class = normalizeClass(row.Class);
+      }
+    });
+  });
+}
 function classList() {
   const raw = STATE.students.map(s => String(s.Class || '').trim()).filter(Boolean);
-  return Array.from(new Set(raw)).sort((a, b) => {
-    const na = parseInt(a.replace(/[^0-9]/g, '')), nb = parseInt(b.replace(/[^0-9]/g, ''));
-    if (!isNaN(na) && !isNaN(nb)) return na - nb;
-    return a.localeCompare(b);
-  });
+  return Array.from(new Set(raw)).sort(classSortCompare);
 }
 
 // ---------------- Chapter status (syllabus revision lifecycle) ----------------
@@ -552,6 +592,28 @@ const DEFAULT_ROSTER_ROOMS = [
   { room: 3, cls: 'Class 10' },
   { room: 4, cls: 'Class 8' },
 ];
+// Current hostel duty roster (same every day, Mon–Sat), from the printed sheet.
+// Index = room number - 1.
+const DEFAULT_ROSTER_ASSIGNMENTS = {
+  morning: ['Gyalar Rava', 'Rejoice Reji', 'Yala Maying', 'Chapi Duchok'],
+  study2:  ['Chapi Duchok', 'Manimegalai', 'Sita Murtem', 'Kainoli Assumi'],
+  study3:  ['Sita Murtem', 'Kainoli Assumi', 'Gyalar Rava', 'Manimegalai'],
+};
+function defaultRosterTeacher(slotId, room) {
+  const arr = DEFAULT_ROSTER_ASSIGNMENTS[slotId];
+  return arr ? (arr[Number(room) - 1] || '') : '';
+}
+// What's actually on duty for a slot/room on a given day: a saved per-day entry
+// wins, then a saved "every day" entry, then the default roster above.
+function rosterTeacherFor(map, slot, day, room) {
+  if (!slot.sameEveryDay) {
+    const d = map[rosterKey(day, slot.id, room)];
+    if (d) return d.TeacherName || '';
+  }
+  const all = map[rosterKey('ALL', slot.id, room)];
+  if (all) return all.TeacherName || '';
+  return defaultRosterTeacher(slot.id, room);
+}
 
 function getRosterSlots() {
   const map = {};
@@ -620,6 +682,41 @@ async function saveRosterAssignment(day, slotId, room, cls, teacherName) {
   return res;
 }
 
+// Admin one-tap: replace everything in the Teachers sheet with the hostel roster
+// (one row per slot + room, same shape as adding a teacher by hand), and save the
+// roster itself so both supervisors see exactly the printed sheet.
+async function applyHostelRosterToSheet(onProgress) {
+  const slots = getRosterSlots();
+  const rooms = getRoomLabels();
+  const toRemove = STATE.teachers.slice();
+  const toAdd = [];
+  slots.forEach(slot => rooms.forEach(rm => {
+    const name = defaultRosterTeacher(slot.id, rm.room);
+    if (name) toAdd.push({ slot, rm, name });
+  }));
+  const total = toRemove.length + toAdd.length * 2;
+  let done = 0;
+  const failures = [];
+  for (const t of toRemove) {
+    const res = await apiPost('removeTeacher', { id: t.ID });
+    if (res && res.ok !== false) STATE.teachers = STATE.teachers.filter(x => x.ID !== t.ID);
+    else failures.push('remove ' + t.Name);
+    onProgress(++done, total);
+  }
+  for (const a of toAdd) {
+    const timing = a.slot.start.toLowerCase() + ' - ' + a.slot.end.toLowerCase();
+    const res = await apiPost('addTeacher', { name: a.name, subject: 'Study duty', timing, room: a.rm.room });
+    if (res && res.ok && res.teacher) STATE.teachers.push(res.teacher);
+    else failures.push('add ' + a.name + ' (' + a.slot.label + ', Room ' + a.rm.room + ')');
+    onProgress(++done, total);
+    const r2 = await saveRosterAssignment('ALL', a.slot.id, a.rm.room, a.rm.cls, a.name);
+    if (!r2 || !r2.ok) failures.push('roster ' + a.name + ' (' + a.slot.label + ', Room ' + a.rm.room + ')');
+    onProgress(++done, total);
+  }
+  return failures;
+}
+function escAttr(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+
 // ---------------- Tabs ----------------
 const TABS = [
   { id: 'overview', label: 'Overview', icon: '\u{1F4CA}' },
@@ -683,6 +780,7 @@ function renderTab() {
   const c = document.getElementById('content');
   c.innerHTML = '';
   try {
+    normalizeStateClasses(); // also catches rows added locally after an upload/save
     if (STATE.tab === 'overview') return renderOverview(c);
     if (STATE.tab === 'duty') {
       renderSubtabBar(c, 'duty');
@@ -977,12 +1075,64 @@ function renderDuty(c) {
 
 // ---------------- WEEKLY DUTY ROSTER (hostel timing + room-wise duty) ----------------
 function renderDutyRoster(c) {
-  c.appendChild(el('<div class="empty" style="margin-bottom:14px;">Hostel study timings and who supervises each room. Edit any field and tap Save — every supervisor sees the update within seconds.</div>'));
-
   const slots = getRosterSlots();
   const rooms = getRoomLabels();
   const rosterMap = getRosterMap();
-  const teacherNames = Array.from(new Set(STATE.teachers.map(t => t.Name))).sort();
+  const teacherNames = Array.from(new Set(
+    STATE.teachers.map(t => t.Name)
+      .concat(Object.values(DEFAULT_ROSTER_ASSIGNMENTS).flat())
+      .filter(Boolean)
+  )).sort();
+
+  // ---- Today's routine (read-only, laid out like the printed sheet) ----
+  const jsDay = new Date().getDay(); // 0 = Sunday
+  const todayCode = ROSTER_DAYS[jsDay - 1] || 'Sun';
+  const todayLabel = ROSTER_DAY_LABELS[todayCode] || 'Sunday';
+  const routineCard = el(`<div class="card" style="margin-bottom:16px;">
+    <div class="card-title" style="margin-bottom:2px;">Today’s routine</div>
+    <div class="empty" style="margin:0 0 12px;padding:0;">${todayLabel} · hostel study duty by room</div>
+  </div>`);
+  let thead = '<tr><th>Study slot</th>' + rooms.map(rm => `<th>Room ${rm.room}<span class="cls">${rm.cls}</span></th>`).join('') + '</tr>';
+  let tbody = '';
+  slots.forEach(slot => {
+    tbody += `<tr><td class="slot">${slot.label}<span class="time">${slot.start} – ${slot.end}</span></td>`;
+    rooms.forEach(rm => {
+      const name = rosterTeacherFor(rosterMap, slot, todayCode, rm.room);
+      tbody += name ? `<td>${name}</td>` : `<td class="unassigned">Not assigned</td>`;
+    });
+    tbody += '</tr>';
+  });
+  routineCard.appendChild(el(`<div class="routine-wrap"><table class="routine-table"><thead>${thead}</thead><tbody>${tbody}</tbody></table></div>`));
+  c.appendChild(routineCard);
+
+  // ---- Admin: push this roster into the Teachers sheet ----
+  if (isAdmin()) {
+    const nAdd = slots.reduce((n, s) => n + rooms.filter(rm => defaultRosterTeacher(s.id, rm.room)).length, 0);
+    const uniq = new Set(Object.values(DEFAULT_ROSTER_ASSIGNMENTS).flat().filter(Boolean)).size;
+    const syncCard = el(`<div class="card" style="margin-bottom:16px;border-left:4px solid var(--navy);">
+      <div class="card-title" style="margin-bottom:4px;">Update Teachers list in Google Sheet</div>
+      <div class="empty" style="margin:0 0 12px;padding:0;">Removes all ${STATE.teachers.length} entries currently in the Teachers list and adds this roster instead — ${nAdd} duty slots across ${uniq} teachers, written straight to your Google Sheet. Also resets the roster below to the printed sheet.</div>
+    </div>`);
+    const syncBtn = el('<button class="btn">Replace Teachers list with this roster</button>');
+    const syncMsg = el('<div style="margin-top:10px;font-size:12.5px;"></div>');
+    syncBtn.onclick = async () => {
+      if (!confirm('This removes all ' + STATE.teachers.length + ' current teacher entries from the Google Sheet and replaces them with the hostel roster. Continue?')) return;
+      syncBtn.disabled = true;
+      syncMsg.innerHTML = '';
+      const failures = await applyHostelRosterToSheet((done, total) => { syncBtn.textContent = 'Updating sheet… ' + done + '/' + total; });
+      syncBtn.disabled = false;
+      syncBtn.textContent = 'Replace Teachers list with this roster';
+      if (!failures.length) { toast('Teachers list updated in Google Sheet'); renderTab(); }
+      else {
+        syncMsg.appendChild(el(`<div class="error-text">${failures.length} step(s) didn’t go through: ${failures.join('; ')}. Tap the button again to retry — it’s safe to re-run.</div>`));
+      }
+    };
+    syncCard.appendChild(syncBtn);
+    syncCard.appendChild(syncMsg);
+    c.appendChild(syncCard);
+  }
+
+  c.appendChild(el('<div class="empty" style="margin:6px 0 14px;">Edit the timings, room labels or who’s on duty below and tap Save — every supervisor sees the change within seconds.</div>'));
 
   // ---- Room labels ----
   const roomCard = el('<div class="card" style="margin-bottom:16px;"><div class="card-title">Rooms</div></div>');
@@ -1058,13 +1208,12 @@ function renderDutyRoster(c) {
       }
       const rowWrap = el('<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;"></div>');
       rooms.forEach(rm => {
-        const key = rosterKey(day, slot.id, rm.room);
-        const existing = rosterMap[key];
+        const currentName = rosterTeacherFor(rosterMap, slot, day, rm.room);
         const cellWrap = el('<div style="min-width:150px;flex:1;"></div>');
         cellWrap.appendChild(el(`<div style="font-size:11.5px;color:var(--muted);margin-bottom:3px;">Room ${rm.room} · ${rm.cls}</div>`));
         const inputId = `roster_${day}_${slot.id}_${rm.room}`;
         const listId = inputId + '_list';
-        cellWrap.appendChild(el(`<input list="${listId}" id="${inputId}" type="text" value="${existing ? existing.TeacherName : ''}" placeholder="Assign teacher" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;box-sizing:border-box;">`));
+        cellWrap.appendChild(el(`<input list="${listId}" id="${inputId}" type="text" value="${escAttr(currentName)}" placeholder="Type or pick a teacher" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;box-sizing:border-box;">`));
         const dl = document.createElement('datalist');
         dl.id = listId;
         teacherNames.forEach(n => { const o = document.createElement('option'); o.value = n; dl.appendChild(o); });
@@ -1412,11 +1561,8 @@ function renderSyllabusCoverage(c) {
     c.appendChild(el('<div class="empty">No chapters uploaded yet — go to Upload lesson plan to add your syllabus.</div>'));
     return;
   }
-  const allClasses = Array.from(classesSeen).sort((a, b) => {
-    const na = parseInt(a.replace(/[^0-9]/g, '')), nb = parseInt(b.replace(/[^0-9]/g, ''));
-    if (!isNaN(na) && !isNaN(nb)) return na - nb;
-    return a.localeCompare(b);
-  });
+  const allClasses = Array.from(classesSeen).sort(classSortCompare);
+  if (syllCoverageClassFilter && !classesSeen.has(syllCoverageClassFilter)) syllCoverageClassFilter = '';
 
   // Class filter chips
   const chipRow = el('<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;"></div>');
